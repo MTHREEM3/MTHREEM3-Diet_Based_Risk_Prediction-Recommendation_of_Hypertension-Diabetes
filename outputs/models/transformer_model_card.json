@@ -1,27 +1,27 @@
 {
   "model_name": "NutrientTransformer",
   "version": "2.0",
-  "created": "2026-10-14T05:24:16.927439",
+  "created": "2026-11-28T06:17:16.486916",
   "task": "Multi-task binary classification: Diabetes + Hypertension risk",
   "architecture": {
     "type": "Transformer Encoder + Multi-Task Heads",
-    "d_model": 128,
+    "d_model": 256,
     "n_heads": 8,
     "n_layers": 4,
-    "d_ff": 256,
+    "d_ff": 512,
     "dropout": 0.2,
     "seq_len": 7,
     "n_nutrients": 20,
     "n_static": 6,
-    "total_params": 571202
+    "total_params": 2169282
   },
   "training": {
     "dataset": "C:\\Users\\Vivobook\\diet_risk_predictor\\data\\processed\\nhanes_merged_dataset.csv",
     "train_size": 13785,
     "val_size": 3447,
     "test_size": 4309,
-    "epochs_run": 41,
-    "best_val_loss": 0.46922341130040573,
+    "epochs_run": 23,
+    "best_val_loss": 0.4733021334872787,
     "loss_fn": "FocalLoss (gamma=2) + Label Smoothing (0.05)",
     "optimizer": "AdamW (lr=3e-4, wd=1e-4)",
     "scheduler": "Warmup + CosineAnnealing",
@@ -29,35 +29,35 @@
     "soft_labels": "Pre-diabetic HbA1c 5.7-6.4% → label=0.6"
   },
   "thresholds": {
-    "diabetes": 0.3600334448160535,
-    "hypertension": 0.48645484949832773
+    "diabetes": 0.3269230769230769,
+    "hypertension": 0.49849498327759195
   },
   "test_performance": {
     "Diabetes": {
-      "threshold": 0.36,
-      "AUC": 0.7963,
-      "Recall": 0.9448,
-      "Precision": 0.4915,
-      "F1": 0.6466,
-      "Fbeta": 0.7977,
-      "Brier": 0.1974,
-      "TP": 1591.0,
-      "FP": 1646.0,
-      "TN": 979.0,
-      "FN": 93.0
+      "threshold": 0.3269,
+      "AUC": 0.7931,
+      "Recall": 0.9596,
+      "Precision": 0.4644,
+      "F1": 0.6259,
+      "Fbeta": 0.7909,
+      "Brier": 0.1989,
+      "TP": 1616.0,
+      "FP": 1864.0,
+      "TN": 761.0,
+      "FN": 68.0
     },
     "Hypertension": {
-      "threshold": 0.4865,
-      "AUC": 0.8099,
-      "Recall": 0.922,
-      "Precision": 0.5466,
-      "F1": 0.6863,
-      "Fbeta": 0.7611,
-      "Brier": 0.2093,
-      "TP": 1585.0,
-      "FP": 1315.0,
-      "TN": 1275.0,
-      "FN": 134.0
+      "threshold": 0.4985,
+      "AUC": 0.8102,
+      "Recall": 0.886,
+      "Precision": 0.5715,
+      "F1": 0.6948,
+      "Fbeta": 0.7577,
+      "Brier": 0.2075,
+      "TP": 1523.0,
+      "FP": 1142.0,
+      "TN": 1448.0,
+      "FN": 196.0
     }
   },
   "nutrient_features": [
@@ -94,17 +94,17 @@
     "method": "Integrated Gradients (n_steps=50, baseline=zero-nutrient)",
     "top_dm_nutrients": [
       "sat_fat_g",
-      "carbs_g",
+      "vit_c_mg",
+      "fiber_g",
       "alcohol_g",
-      "total_fat_g",
       "caffeine_mg"
     ],
     "top_htn_nutrients": [
-      "sat_fat_g",
-      "cholesterol_mg",
-      "iron_mg",
       "fiber_g",
-      "alcohol_g"
+      "vit_c_mg",
+      "total_fat_g",
+      "alcohol_g",
+      "iron_mg"
     ]
   },
   "intended_use": "Short-term dietary risk screening for diabetes and hypertension. Supports Burmese cuisine via myanmar_cuisine_nutrition_full.csv. NOT a clinical diagnostic tool.",

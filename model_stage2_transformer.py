@@ -75,18 +75,18 @@ CFG = {
     "noise_clips":      (0.5, 1.8), # realistic daily bounds
 
     # Model
-    "d_model":          128,        # embedding dimension
+    "d_model":          256,        # embedding dimension
     "nhead":            8,          # attention heads
     "num_layers":       4,          # transformer encoder layers
-    "d_ff":             256,        # feedforward dimension
+    "d_ff":             512,        # feedforward dimension
     "dropout":          0.2,
     "n_static":         6,          # demographic features fed as static
 
     # Training
     "batch_size":       256,
-    "epochs":           80,
-    "patience":         12,         # early stopping patience
-    "lr":               3e-4,
+    "epochs":           100,
+    "patience":         15,         # early stopping patience
+    "lr":               2e-4,
     "weight_decay":     1e-4,
     "grad_clip":        1.0,
     "label_smoothing":  0.05,
@@ -133,16 +133,26 @@ STATIC_FEATURES = ["age", "gender", "race_ethnicity", "bmi", "waist_cm", "povert
 
 # Column mapping from NHANES averaged names → nutrient feature names
 COL_MAP = {
-    "calories_avg":       "calories",      "protein_g_avg":    "protein_g",
-    "carbs_g_avg":        "carbs_g",       "sugar_g_avg":      "sugar_g",
-    "fiber_g_avg":        "fiber_g",       "total_fat_g_avg":  "total_fat_g",
-    "sat_fat_g_avg":      "sat_fat_g",     "cholesterol_mg_avg":"cholesterol_mg",
-    "sodium_mg_avg":      "sodium_mg",     "potassium_mg_avg": "potassium_mg",
-    "calcium_mg_avg":     "calcium_mg",    "magnesium_mg_avg": "magnesium_mg",
-    "iron_mg_avg":        "iron_mg",       "zinc_mg_avg":      "zinc_mg",
-    "vit_c_mg_avg":       "vit_c_mg",      "vit_b6_mg_avg":    "vit_b6_mg",
-    "vit_b12_mcg_avg":    "vit_b12_mcg",   "vit_d_mcg_avg":    "vit_d_mcg",
-    "caffeine_mg_avg":    "caffeine_mg",   "alcohol_g_avg":    "alcohol_g",
+    "calories_avg":       "calories",
+    "protein_g_avg":      "protein_g",
+    "carbs_g_avg":        "carbs_g",
+    "sugar_g_avg":        "sugar_g",
+    "fiber_g_avg":        "fiber_g",
+    "total_fat_g_avg":    "total_fat_g",
+    "sat_fat_g_avg":      "sat_fat_g",
+    "cholesterol_mg_avg": "cholesterol_mg",
+    "caffeine_mg_avg":    "caffeine_mg",
+    "alcohol_g_avg":      "alcohol_g",
+    "sodium_mg_avg":      "sodium_mg",
+    "potassium_mg_avg":   "potassium_mg",
+    "calcium_mg_avg":     "calcium_mg",
+    "magnesium_mg_avg":   "magnesium_mg",
+    "iron_mg_avg":        "iron_mg",
+    "zinc_mg_avg":        "zinc_mg",
+    "vit_c_mg_avg":       "vit_c_mg",
+    "vit_b6_mg_avg":      "vit_b6_mg",
+    "vit_b12_mcg_avg":    "vit_b12_mcg",
+    "vit_d_mcg_avg":      "vit_d_mcg",
 }
 
 # ══════════════════════════════════════════════════════════════════════════════

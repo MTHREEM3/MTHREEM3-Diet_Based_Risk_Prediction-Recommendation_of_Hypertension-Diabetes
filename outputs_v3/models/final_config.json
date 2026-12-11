@@ -1,0 +1,37 @@
+{
+  "created": "2026-12-08T08:36:20",
+  "dataset_fingerprint": "20616f3094b5",
+  "selection_rule": "highest VALIDATION AUC among models that take diet inputs",
+  "thresholds": {
+    "lr_static_diet": {
+      "diabetes": 0.135,
+      "hypertension": 0.405
+    },
+    "mlp_static_diet": {
+      "diabetes": 0.17,
+      "hypertension": 0.41
+    },
+    "transformer_v2": {
+      "diabetes": 0.115,
+      "hypertension": 0.425
+    },
+    "xgb_extended": {
+      "diabetes": 0.125,
+      "hypertension": 0.395
+    },
+    "xgb_static_diet": {
+      "diabetes": 0.145,
+      "hypertension": 0.35
+    }
+  },
+  "diabetes": {
+    "model": "lr_static_diet",
+    "val_auc": 0.8165,
+    "test_auc": 0.8009
+  },
+  "hypertension": {
+    "model": "xgb_static_diet",
+    "val_auc": 0.8025,
+    "test_auc": 0.8173
+  }
+}

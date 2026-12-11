@@ -1,0 +1,86 @@
+{
+  "model": "NutrientTransformer v2",
+  "config": {
+    "d_model": 64,
+    "nhead": 4,
+    "num_layers": 2,
+    "d_ff": 128,
+    "dropout": 0.2,
+    "batch_size": 256,
+    "epochs": 120,
+    "patience": 15,
+    "warmup": 5,
+    "lr": 0.0003,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "days": 7,
+    "sigma_shared": 0.25,
+    "sigma_each": 0.15,
+    "asian_weight": 1.0,
+    "tta": 5,
+    "seed": 42
+  },
+  "parameters": 78594,
+  "best_epoch": 30,
+  "split_sizes": [
+    9484,
+    2033,
+    2033
+  ],
+  "dataset_fingerprint": "7c22b8c9e8ab",
+  "targets": "diabetes (diabetes only, no pre-diabetes) and hypertension",
+  "test_set": "real NHANES rows only; same split as all baselines",
+  "calibration": "isotonic regression fitted on the validation set",
+  "thresholds": {
+    "diabetes": 0.145,
+    "hypertension": 0.405
+  },
+  "test_metrics": {
+    "diabetes": {
+      "n": 2033,
+      "prevalence": 0.16576487948844074,
+      "AUC": 0.8021824785846257,
+      "PR_AUC": 0.42602311587255187,
+      "Brier": 0.1161634266323939,
+      "threshold": 0.145,
+      "Recall": 0.7863501483679525,
+      "Precision": 0.32919254658385094,
+      "F1": 0.46409807355516636,
+      "Fbeta": 0.46409807355516636,
+      "TP": 265,
+      "FP": 540,
+      "TN": 1156,
+      "FN": 72,
+      "AUC_CI95": [
+        0.778251931863979,
+        0.8239780525932474
+      ]
+    },
+    "hypertension": {
+      "n": 2033,
+      "prevalence": 0.4195769798327595,
+      "AUC": 0.8201452500645777,
+      "PR_AUC": 0.7430487339679743,
+      "Brier": 0.17057324252764902,
+      "threshold": 0.405,
+      "Recall": 0.8171160609613131,
+      "Precision": 0.6544600938967137,
+      "F1": 0.7267987486965589,
+      "Fbeta": 0.7267987486965589,
+      "TP": 697,
+      "FP": 368,
+      "TN": 812,
+      "FN": 156,
+      "AUC_CI95": [
+        0.8008866545501384,
+        0.8381964591589245
+      ]
+    }
+  },
+  "sequence_note": "NHANES provides 1-2 recalled days per person. The 7-day sequence is SIMULATED around each person's average intake (log-normal, mean-preserving). Only the weekly mean carries real information.",
+  "limitations": [
+    "US NHANES population; no direct validation on a Myanmar cohort",
+    "Dietary recall is self-reported and noisy",
+    "Not a diagnostic tool"
+  ]
+}

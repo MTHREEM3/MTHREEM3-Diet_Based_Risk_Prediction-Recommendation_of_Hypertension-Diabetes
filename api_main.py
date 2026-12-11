@@ -1,929 +1,913 @@
 """
-╔══════════════════════════════════════════════════════════════════════════════╗
-║  FastAPI Backend — Diet-Based Risk Prediction System                        ║
-║  Project : Diet-Based Risk Prediction of Diabetes & Hypertension           ║
-║            with Burmese Cuisine Support                                     ║
-║                                                                             ║
-║  Endpoints:                                                                 ║
-║   POST /predict/weekly-log      — 7-day meal log → risk scores             ║
-║   POST /predict/single-day      — 1-day snapshot → risk scores             ║
-║   POST /cuisine/lookup          — dish name → nutrition facts              ║
-║   POST /cuisine/search          — search dishes by name/category           ║
-║   GET  /cuisine/categories      — list all categories                      ║
-║   POST /recommend/alternatives  — dish → healthier alternatives            ║
-║   GET  /model/info              — model card and performance stats         ║
-║   GET  /health                  — health check                             ║
-║                                                                             ║
-║  Run:                                                                       ║
-║    pip install fastapi uvicorn pydantic pandas numpy torch joblib          ║
-║    uvicorn api_main:app --host 0.0.0.0 --port 8000 --reload               ║
-║                                                                             ║
-║  Docs:  http://localhost:8000/docs                                          ║
-╚══════════════════════════════════════════════════════════════════════════════╝
+api_main.py - Diet-based diabetes / hypertension screening API   (v4 - runs on the v2 pipeline)
+================================================================================================
+Run (from the project folder, with dr_core.py and dr_model.py next to this file):
+    uvicorn api_main:app --host 0.0.0.0 --port 8000 --reload
+Docs:
+    http://localhost:8000/docs
+
+Needs the files written by:  train_baselines.py, train_transformer.py, compare_models.py
+(compare_models.py writes outputs_v2/models/final_config.json + calibration_all.pkl).
+
+How models are chosen
+---------------------
+* "model": "auto" (default) uses final_config.json: for each disease the servable model with the
+  highest VALIDATION AUC (they can differ, e.g. XGBoost for diabetes, transformer for hypertension).
+* Force one by name: xgb_extended | xgb_static_diet | lr_static_diet | mlp_static_diet | transformer_v2.
+  The old names still work: "xgboost" -> best XGBoost, "transformer_original"/"transformer_balanced"
+  -> transformer_v2.
+* The API starts with whatever it finds and reports what is missing at /health.
+
+Important
+---------
+* Probabilities are CALIBRATED to the NHANES (US) data the models were trained on (isotonic
+  regression on a held-out validation set).  Prevalence in Myanmar can differ, so treat them as
+  screening estimates, not personal risk.  "screening_positive" means "worth an HbA1c / blood
+  pressure check", not "has the disease".
+* Nutrients you do not send are left blank (null) and filled with the TRAINING median + the
+  `diet_missing` flag - never treated as zero.  The cuisine table has no cholesterol, B6, B12,
+  vitamin D, caffeine or alcohol, so meal logs built from it always leave those blank.
+* The model was trained on full-day intake.  Log everything eaten and drunk, or the totals will look
+  like starvation and the estimate will be unreliable.
+* The 7-day pattern inside the transformer is simulated around the weekly average (NHANES has no
+  7-day diaries); the weekly average is the real signal.
 """
 
-import os, math, json, time, warnings
+import glob
+import json
+import math
+import os
+import time
+import warnings
+from contextlib import asynccontextmanager
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
 warnings.filterwarnings("ignore")
 
-from typing import Optional, List, Dict, Any
-from datetime import datetime
-from functools import lru_cache
-
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
 import torch
-import torch.nn as nn
-
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, validator
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, create_model
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  PATHS  — adjust if folder structure differs
-# ══════════════════════════════════════════════════════════════════════════════
+from env_loader import load_dotenv
+load_dotenv()                       # read .env before modules that snapshot env vars
 
-BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
-MODELS_DIR = os.path.join(BASE_DIR, "outputs", "models")
-CUISINE_CSV = os.path.join(BASE_DIR, "myanmar_cuisine_nutrition_full.csv")
+# Default the served run to the chosen final models (v3 "optimpute"). An explicit
+# DR_OUT in .env / the environment still wins; fall back if the folder is absent.
+if not os.environ.get("DR_OUT"):
+    _optimpute = os.path.join(os.path.dirname(os.path.abspath(__file__)), "outputs_v3_optimpute")
+    if os.path.isdir(os.path.join(_optimpute, "models")):
+        os.environ["DR_OUT"] = _optimpute
 
-TRANSFORMER_WEIGHTS = os.path.join(MODELS_DIR, "transformer_best.pt")
-TRANSFORMER_PREPS   = os.path.join(MODELS_DIR, "transformer_preprocessors.pkl")
-TRANSFORMER_THRESHS = os.path.join(MODELS_DIR, "transformer_thresholds.pkl")
-TRANSFORMER_CARD    = os.path.join(MODELS_DIR, "transformer_model_card.json")
+import dr_core as C
+import dr_model as M
+import db
+import auth
+import i18n as L
+import recommender as R
 
-XGB_DM_MODEL  = os.path.join(MODELS_DIR, "xgb_diabetes_v3.pkl")
-XGB_HTN_MODEL = os.path.join(MODELS_DIR, "xgb_hypertension_v3.pkl")
-XGB_DM_PREP   = os.path.join(MODELS_DIR, "preprocessor_diabetes_v3.pkl")
-XGB_HTN_PREP  = os.path.join(MODELS_DIR, "preprocessor_hypertension_v3.pkl")
-XGB_THRESHS   = os.path.join(MODELS_DIR, "thresholds_v3.pkl")
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+TASKS = ("diabetes", "hypertension")
+TASK_Y = {"diabetes": "y_dm", "hypertension": "y_htn"}
+WEB_DIR = os.path.join(C.PROJECT_DIR, "web")
+DISCLAIMER = ("Screening aid only, not a diagnosis. A positive result means a blood-sugar (HbA1c) or "
+              "blood-pressure check is worthwhile. Please see a clinician for any health decision.")
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  MODEL DEFINITIONS (must match training code exactly)
-# ══════════════════════════════════════════════════════════════════════════════
+# Which model answers when the client sends "model": "auto".
+# The v2 comparison found every diet model statistically tied, so the default is chosen on
+# purpose (simple inputs, SHAP explanations) instead of by a 0.001 validation-AUC difference.
+# Set a value to None to use the best-by-validation model from final_config.json instead.
+DEFAULT_MODEL = {"diabetes": "xgb_static_diet", "hypertension": "xgb_static_diet"}
 
-NUTRIENT_FEATURES = [
-    "calories",     "protein_g",    "carbs_g",      "sugar_g",
-    "fiber_g",      "total_fat_g",  "sat_fat_g",    "cholesterol_mg",
-    "sodium_mg",    "potassium_mg", "calcium_mg",   "magnesium_mg",
-    "iron_mg",      "zinc_mg",      "vit_c_mg",     "vit_b6_mg",
-    "vit_b12_mcg",  "vit_d_mcg",    "caffeine_mg",  "alcohol_g",
-]
-N_NUTRIENTS   = len(NUTRIENT_FEATURES)
-SEQ_LEN       = 7
-DEVICE        = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# names the old UI/clients may still send -> v2 model names (first one available wins)
+ALIASES = {
+    "xgboost": ["xgb_extended", "xgb_static_diet"],
+    "logistic": ["lr_static_diet"],
+    "transformer": ["transformer_v2"],
+    "transformer_original": ["transformer_v2"],
+    "transformer_balanced": ["transformer_v2"],
+}
 
-XGB_FEATURE_COLS = [
-    "age", "gender", "race_ethnicity", "education", "poverty_ratio",
-    "bmi", "waist_cm", "weight_kg", "height_cm",
-    "calories_avg", "protein_g_avg", "carbs_g_avg", "sugar_g_avg",
-    "fiber_g_avg", "total_fat_g_avg", "sat_fat_g_avg", "cholesterol_mg_avg",
-    "sodium_mg_avg", "potassium_mg_avg", "calcium_mg_avg", "magnesium_mg_avg",
-    "iron_mg_avg", "zinc_mg_avg", "vit_c_mg_avg", "vit_b6_mg_avg",
-    "vit_b12_mcg_avg", "vit_d_mcg_avg", "caffeine_mg_avg", "alcohol_g_avg",
-    "carb_pct_cal", "fat_pct_cal", "protein_pct_cal", "na_k_ratio",
-]
+# cuisine-table column -> model nutrient (only these exist in the cuisine CSV)
+CUISINE_TO_NUTRIENT = {
+    "calories_kcal": "calories", "protein_g": "protein_g", "carbs_g": "carbs_g", "sugar_g": "sugar_g",
+    "fiber_g": "fiber_g", "total_fat_g": "total_fat_g", "sat_fat_g": "sat_fat_g",
+    "sodium_mg": "sodium_mg", "potassium_mg": "potassium_mg", "calcium_mg": "calcium_mg",
+    "magnesium_mg": "magnesium_mg", "iron_mg": "iron_mg", "zinc_mg": "zinc_mg", "vit_c_mg": "vit_c_mg",
+}
 
-
-class SinusoidalPositionalEncoding(nn.Module):
-    def __init__(self, d_model, max_len=7, dropout=0.1):
-        super().__init__()
-        self.dropout = nn.Dropout(dropout)
-        pe  = torch.zeros(max_len, d_model)
-        pos = torch.arange(max_len).unsqueeze(1).float()
-        div = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
-        pe[:, 0::2] = torch.sin(pos * div)
-        pe[:, 1::2] = torch.cos(pos * div)
-        self.register_buffer("pe", pe.unsqueeze(0))
-
-    def forward(self, x):
-        return self.dropout(x + self.pe[:, :x.size(1)])
-
-
-class NutrientTransformer(nn.Module):
-    def __init__(self, n_nutrients=20, n_static=6,
-                 d_model=128, nhead=8, num_layers=4, d_ff=256, dropout=0.2):
-        super().__init__()
-        self.input_proj = nn.Sequential(nn.Linear(n_nutrients, d_model), nn.LayerNorm(d_model))
-        self.pos_enc    = SinusoidalPositionalEncoding(d_model, max_len=7, dropout=dropout)
-        enc_layer = nn.TransformerEncoderLayer(
-            d_model=d_model, nhead=nhead, dim_feedforward=d_ff,
-            dropout=dropout, activation="gelu", batch_first=True, norm_first=True,
-        )
-        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=num_layers,
-                                                  norm=nn.LayerNorm(d_model))
-        self.static_enc = nn.Sequential(
-            nn.Linear(n_static, 64), nn.LayerNorm(64), nn.GELU(), nn.Dropout(dropout),
-            nn.Linear(64, 64), nn.GELU(),
-        )
-        fused_dim = d_model + 64
-        self.fusion = nn.Sequential(
-            nn.Linear(fused_dim, 128), nn.LayerNorm(128), nn.GELU(), nn.Dropout(dropout),
-            nn.Linear(128, 64), nn.GELU(), nn.Dropout(dropout * 0.5),
-        )
-        self.diabetes_head     = nn.Linear(64, 1)
-        self.hypertension_head = nn.Linear(64, 1)
-
-    def forward(self, seq, static):
-        x = self.input_proj(seq)
-        x = self.pos_enc(x)
-        x = self.transformer(x)
-        dietary_emb = x.mean(dim=1)
-        static_emb  = self.static_enc(static)
-        fused  = torch.cat([dietary_emb, static_emb], dim=1)
-        shared = self.fusion(fused)
-        return (torch.sigmoid(self.diabetes_head(shared)).squeeze(-1),
-                torch.sigmoid(self.hypertension_head(shared)).squeeze(-1))
+# Display metadata for the UI (units and friendly labels).
+NUTRIENT_META = {
+    "calories": ("Calories", "kcal"), "protein_g": ("Protein", "g"), "carbs_g": ("Carbohydrate", "g"),
+    "sugar_g": ("Sugar", "g"), "fiber_g": ("Fibre", "g"), "total_fat_g": ("Total fat", "g"),
+    "sat_fat_g": ("Saturated fat", "g"), "cholesterol_mg": ("Cholesterol", "mg"),
+    "sodium_mg": ("Sodium", "mg"), "potassium_mg": ("Potassium", "mg"),
+    "calcium_mg": ("Calcium", "mg"), "magnesium_mg": ("Magnesium", "mg"),
+    "iron_mg": ("Iron", "mg"), "zinc_mg": ("Zinc", "mg"), "vit_c_mg": ("Vitamin C", "mg"),
+    "vit_b6_mg": ("Vitamin B6", "mg"), "vit_b12_mcg": ("Vitamin B12", "µg"),
+    "vit_d_mcg": ("Vitamin D", "µg"), "caffeine_mg": ("Caffeine", "mg"),
+    "alcohol_g": ("Alcohol", "g"),
+}
+STATIC_FEATURES = ["age", "gender", "race_ethnicity", "bmi", "waist_cm", "poverty_ratio"]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  MODEL LOADER (singleton with lazy loading)
+#  STATE
 # ══════════════════════════════════════════════════════════════════════════════
+class Store:
+    transformer: Optional[dict] = None          # model, prep, cfg
+    tab: Dict[str, dict] = {}                   # name -> kind, models{task}, explainers{task}
+    prep_tab: Optional[C.Preprocessor] = None
+    cal: Dict[str, dict] = {}                   # name -> task -> {isotonic, threshold}
+    final: Optional[dict] = None
+    cuisine: Optional[pd.DataFrame] = None
+    problems: List[str] = []
 
-class ModelStore:
-    """Thread-safe singleton that loads models once at startup."""
-    _transformer     = None
-    _transformer_preps  = None
-    _transformer_thresh = None
-    _xgb_dm          = None
-    _xgb_htn         = None
-    _xgb_dm_prep     = None
-    _xgb_htn_prep    = None
-    _xgb_thresh      = None
-    _cuisine_df      = None
-    _model_card      = None
-    _ready           = False
 
-    @classmethod
-    def load_all(cls):
-        print("Loading models...", flush=True)
+S = Store()
 
-        # ── Transformer ───────────────────────────────────────────────────
-        if os.path.exists(TRANSFORMER_PREPS) and os.path.exists(TRANSFORMER_WEIGHTS):
-            preps = joblib.load(TRANSFORMER_PREPS)
-            cls._transformer_preps  = preps
-            cls._transformer_thresh = joblib.load(TRANSFORMER_THRESHS)
-            n_static = len(preps.get("static_features", ["age","gender","race_ethnicity",
-                                                          "bmi","waist_cm","poverty_ratio"]))
-            cls._transformer = NutrientTransformer(n_static=n_static).to(DEVICE)
-            cls._transformer.load_state_dict(
-                torch.load(TRANSFORMER_WEIGHTS, map_location=DEVICE)
-            )
-            cls._transformer.eval()
-            print("  ✓ NutrientTransformer loaded")
+
+def find_candidates(pattern: str) -> List[str]:
+    dirs = [os.getcwd(), C.PROJECT_DIR] + [os.path.join(C.PROJECT_DIR, s)
+                                           for s in ("data", "data/processed", "outputs")]
+    hits = set()
+    for d in dirs:
+        hits.update(glob.glob(os.path.join(d, pattern)))
+    return sorted(hits, key=os.path.getmtime, reverse=True)
+
+
+def load_cuisine_table() -> tuple:
+    """Find and read the Myanmar cuisine table (.xlsx or .csv)."""
+    patterns = (
+        "merged_myanmar_food_dataset*.xlsx",
+        "myanmar_cuisine*.xlsx",
+        "*myanmar*food*.xlsx",
+        "merged_myanmar_food_dataset*.csv",
+        "myanmar_cuisine*.csv",
+    )
+    for pattern in patterns:
+        hits = find_candidates(pattern)
+        if not hits:
+            continue
+        path = hits[0]
+        if path.lower().endswith((".xlsx", ".xls")):
+            df = pd.read_excel(path)
         else:
-            print("  ! NutrientTransformer weights not found — run Stage 2 first")
-
-        # ── XGBoost (baseline fallback) ───────────────────────────────────
-        for path, attr, label in [
-            (XGB_DM_MODEL,  "_xgb_dm",      "XGBoost DM"),
-            (XGB_HTN_MODEL, "_xgb_htn",     "XGBoost HTN"),
-            (XGB_DM_PREP,   "_xgb_dm_prep", "XGBoost DM preprocessor"),
-            (XGB_HTN_PREP,  "_xgb_htn_prep","XGBoost HTN preprocessor"),
-        ]:
-            if os.path.exists(path):
-                setattr(cls, attr, joblib.load(path))
-                print(f"  ✓ {label} loaded")
-            else:
-                print(f"  ! {label} not found")
-
-        if os.path.exists(XGB_THRESHS):
-            cls._xgb_thresh = joblib.load(XGB_THRESHS)
-
-        # ── Cuisine dataset ───────────────────────────────────────────────
-        if os.path.exists(CUISINE_CSV):
-            cls._cuisine_df = pd.read_csv(CUISINE_CSV)
-            print(f"  ✓ Cuisine dataset loaded ({len(cls._cuisine_df):,} dishes)")
-        else:
-            print("  ! Cuisine CSV not found")
-            cls._cuisine_df = pd.DataFrame()
-
-        # ── Model card ────────────────────────────────────────────────────
-        if os.path.exists(TRANSFORMER_CARD):
-            with open(TRANSFORMER_CARD, encoding="utf-8") as f:
-                cls._model_card = json.load(f)
-
-        cls._ready = True
-        active = ("NutrientTransformer" if cls._transformer else "") + \
-                 (" + XGBoost" if cls._xgb_dm else "")
-        print(f"  ✓ Ready — active models: {active or 'None (train first)'}")
+            df = pd.read_csv(path)
+        if "dish_name" not in df.columns:
+            continue
+        df["_en"] = df["dish_name"].astype(str).str.lower().str.strip()
+        return df, path
+    return None, None
 
 
-store = ModelStore()
+def load_all():
+    S.transformer, S.tab, S.prep_tab, S.cal, S.final = None, {}, None, {}, None
+    S.cuisine, S.problems = None, []
+    mdir = C.DIRS["models"]
+    print(f"Loading models from {mdir} ...")
+
+    # calibrators + thresholds + model choice (written by compare_models.py)
+    p = os.path.join(mdir, "calibration_all.pkl")
+    if os.path.exists(p):
+        S.cal = joblib.load(p)
+    else:
+        S.problems.append("calibration_all.pkl missing - run compare_models.py")
+    p = os.path.join(mdir, "final_config.json")
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as f:
+            S.final = json.load(f)
+        print(f"  final_config.json <- {p}")
+    else:
+        S.problems.append("final_config.json missing - run compare_models.py; using default model order")
+
+    # transformer v2
+    try:
+        model, ck = M.load_checkpoint(os.path.join(mdir, "transformer_v2.pt"), DEVICE)
+        prep = C.Preprocessor.load(os.path.join(mdir, "transformer_v2_prep.pkl"))
+        S.transformer = dict(model=model, prep=prep, cfg=ck["cfg"])
+        if "transformer_v2" not in S.cal:                      # fall back to its own calibrators
+            own = os.path.join(mdir, "transformer_v2_calib.pkl")
+            if os.path.exists(own):
+                old = joblib.load(own)
+                S.cal["transformer_v2"] = {t: {"isotonic": old[t]["isotonic"],
+                                               "threshold": old[t]["threshold"]} for t in TASKS}
+        print("  loaded transformer_v2")
+    except FileNotFoundError:
+        S.problems.append("transformer_v2: files not found - run train_transformer.py")
+        print("  [skip] transformer_v2: files not found")
+    except Exception as e:                                       # keep the API alive
+        S.problems.append(f"transformer_v2: {type(e).__name__}: {e}")
+        print(f"  [error] transformer_v2: {type(e).__name__}: {e}")
+
+    # tabular models (logistic regression / MLP / XGBoost)
+    try:
+        S.prep_tab = C.Preprocessor.load(os.path.join(mdir, "baseline_prep.pkl"))
+    except FileNotFoundError:
+        S.problems.append("baseline_prep.pkl missing - run train_baselines.py")
+    try:
+        import shap
+    except Exception:
+        shap = None
+    if S.prep_tab is not None:
+        for name, kind in C.TABULAR_MODELS.items():
+            mods = {}
+            for task in TASKS:
+                f = os.path.join(mdir, f"{name}_{TASK_Y[task]}.pkl")
+                if os.path.exists(f):
+                    mods[task] = joblib.load(f)
+            if len(mods) < 2:
+                continue
+            expl = {}
+            if shap is not None and name.startswith("xgb"):
+                for task, m in mods.items():
+                    try:
+                        expl[task] = shap.TreeExplainer(m)
+                    except Exception:
+                        pass
+            S.tab[name] = dict(kind=kind, models=mods, explainers=expl)
+            print(f"  loaded {name}")
+
+    try:
+        S.cuisine, cuisine_path = load_cuisine_table()
+    except Exception as e:
+        S.cuisine, cuisine_path = None, None
+        S.problems.append(f"cuisine table could not be read: {type(e).__name__}: {e}")
+    if S.cuisine is not None:
+        print(f"  cuisine table: {len(S.cuisine):,} dishes <- {cuisine_path}")
+    else:
+        S.problems.append("cuisine table not found (myanmar_cuisine*.csv / merged_myanmar_food_dataset*.xlsx)")
+    print("Ready.")
+
+
+@asynccontextmanager
+async def lifespan(app):
+    load_all()
+    yield
+
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  PYDANTIC SCHEMAS
+#  SCHEMAS  (written to work with pydantic v1 and v2)
 # ══════════════════════════════════════════════════════════════════════════════
-
-class DailyNutrients(BaseModel):
-    """One day of nutritional intake."""
-    calories:      float = Field(0.0, ge=0, description="Total calories (kcal)")
-    protein_g:     float = Field(0.0, ge=0, description="Protein (g)")
-    carbs_g:       float = Field(0.0, ge=0, description="Total carbohydrates (g)")
-    sugar_g:       float = Field(0.0, ge=0, description="Total sugar (g)")
-    fiber_g:       float = Field(0.0, ge=0, description="Dietary fiber (g)")
-    total_fat_g:   float = Field(0.0, ge=0, description="Total fat (g)")
-    sat_fat_g:     float = Field(0.0, ge=0, description="Saturated fat (g)")
-    cholesterol_mg:float = Field(0.0, ge=0, description="Cholesterol (mg)")
-    sodium_mg:     float = Field(0.0, ge=0, description="Sodium (mg)")
-    potassium_mg:  float = Field(0.0, ge=0, description="Potassium (mg)")
-    calcium_mg:    float = Field(0.0, ge=0, description="Calcium (mg)")
-    magnesium_mg:  float = Field(0.0, ge=0, description="Magnesium (mg)")
-    iron_mg:       float = Field(0.0, ge=0, description="Iron (mg)")
-    zinc_mg:       float = Field(0.0, ge=0, description="Zinc (mg)")
-    vit_c_mg:      float = Field(0.0, ge=0, description="Vitamin C (mg)")
-    vit_b6_mg:     float = Field(0.0, ge=0, description="Vitamin B6 (mg)")
-    vit_b12_mcg:   float = Field(0.0, ge=0, description="Vitamin B12 (mcg)")
-    vit_d_mcg:     float = Field(0.0, ge=0, description="Vitamin D (mcg)")
-    caffeine_mg:   float = Field(0.0, ge=0, description="Caffeine (mg)")
-    alcohol_g:     float = Field(0.0, ge=0, description="Alcohol (g)")
-
-    def to_array(self) -> np.ndarray:
-        return np.array([getattr(self, f) for f in NUTRIENT_FEATURES], dtype=np.float32)
+DailyNutrients = create_model(
+    "DailyNutrients",
+    **{f: (Optional[float], Field(None, ge=0)) for f in C.NUTRIENTS})
 
 
 class Demographics(BaseModel):
-    age:            float = Field(..., ge=18, le=110, description="Age in years")
-    gender:         int   = Field(..., ge=1, le=2, description="1=Male, 2=Female")
-    bmi:            float = Field(..., ge=10, le=80, description="BMI kg/m²")
-    waist_cm:       float = Field(..., ge=40, le=200, description="Waist circumference (cm)")
-    race_ethnicity: int   = Field(3, ge=1, le=7,
-                                  description="NHANES code: 6=Asian (Myanmar default)")
-    education:      int   = Field(3, ge=1, le=5, description="1=<9th grade … 5=College+")
-    poverty_ratio:  float = Field(2.0, ge=0.1, le=5.0,
-                                  description="Income to poverty ratio")
-    weight_kg:      Optional[float] = Field(None, ge=20, le=300)
-    height_cm:      Optional[float] = Field(None, ge=100, le=250)
+    age: float = Field(..., ge=18, le=110, description="years")
+    gender: int = Field(..., ge=1, le=2, description="1 = male, 2 = female")
+    bmi: float = Field(..., ge=10, le=80)
+    waist_cm: float = Field(..., ge=40, le=200)
+    race_ethnicity: int = Field(6, ge=1, le=7, description="NHANES code; 6 = Asian (default)")
+    education: int = Field(3, ge=1, le=5)
+    poverty_ratio: float = Field(2.0, ge=0, le=5)
+    weight_kg: Optional[float] = Field(None, ge=20, le=300)
+    height_cm: Optional[float] = Field(None, ge=100, le=250)
 
 
-class WeeklyLogRequest(BaseModel):
-    weekly_log:   List[DailyNutrients] = Field(..., min_items=1, max_items=7)
+class WeeklyRequest(BaseModel):
+    weekly_log: List[DailyNutrients]
     demographics: Demographics
-    model:        str = Field("transformer",
-                              description="'transformer' or 'xgboost' or 'ensemble'")
-
-    @validator("weekly_log")
-    def pad_to_seven_days(cls, v):
-        """Pad shorter logs by repeating the last day."""
-        while len(v) < SEQ_LEN:
-            v.append(v[-1])
-        return v[:SEQ_LEN]
+    model: str = Field("auto", description="auto | xgboost | transformer | or an exact model name")
+    lang: str = Field("en", description="en | my")
 
 
 class SingleDayRequest(BaseModel):
-    """Quick prediction from a single day of eating (duplicated to 7 days)."""
     daily_nutrients: DailyNutrients
-    demographics:    Demographics
-    model:           str = Field("xgboost")
+    demographics: Demographics
+    model: str = "auto"
+    lang: str = Field("en", description="en | my")
 
 
-class CuisineLookupRequest(BaseModel):
-    dish_name: str = Field(..., description="Dish name (English or Burmese)")
+class TaskResult(BaseModel):
+    engine: str
+    probability: float
+    threshold: float
+    high_threshold: Optional[float] = None
+    screening_positive: bool
+    risk_level: str
+    risk_level_label: str = ""
+    method: str
+    top_drivers: List[Dict[str, Any]]
 
 
-class CuisineSearchRequest(BaseModel):
-    query:    Optional[str]  = Field(None, description="Search term")
-    category: Optional[str]  = Field(None, description="Filter by category")
-    limit:    int            = Field(10, ge=1, le=50)
-
-
-class AlternativesRequest(BaseModel):
-    dish_name:  str  = Field(..., description="Dish to find healthier alternatives for")
-    condition:  str  = Field("both",
-                             description="'diabetes', 'hypertension', or 'both'")
-    n_results:  int  = Field(5, ge=1, le=20)
-
-
-# ── Response schemas ───────────────────────────────────────────────────────────
-
-class RiskScore(BaseModel):
-    probability:  float
-    risk_class:   int
-    threshold:    float
-    risk_level:   str   # Low / Moderate / High
-    top_drivers:  List[Dict[str, Any]]
-
-
-class PredictionResponse(BaseModel):
-    model_used:   str
-    diabetes:     RiskScore
-    hypertension: RiskScore
-    advice:       List[str]
-    timestamp:    str
+class PredictResponse(BaseModel):
+    diabetes: TaskResult
+    hypertension: TaskResult
+    advice: List[str]
+    notes: List[str]
+    diet_check: List[Dict[str, Any]] = []
+    recommendations: List[Dict[str, Any]] = []
+    swaps: List[Dict[str, Any]] = []
+    history_id: Optional[int] = None
+    disclaimer: str
+    timestamp: str
     inference_ms: float
 
 
-class NutritionFacts(BaseModel):
-    dish_name:         str
-    dish_name_burmese: Optional[str]
-    category:          Optional[str]
-    serving_size_g:    Optional[float]
-    calories_kcal:     Optional[float]
-    carbs_g:           Optional[float]
-    sugar_g:           Optional[float]
-    fiber_g:           Optional[float]
-    protein_g:         Optional[float]
-    total_fat_g:       Optional[float]
-    sat_fat_g:         Optional[float]
-    sodium_mg:         Optional[float]
-    potassium_mg:      Optional[float]
-    glycemic_index:    Optional[float]
-    fried_ratio:       Optional[float]
-    veg_ratio:         Optional[float]
-    notes:             Optional[str]
+class DishItem(BaseModel):
+    name: str
+    servings: float = Field(1.0, gt=0, le=10)
+
+
+class DishDay(BaseModel):
+    dishes: List[DishItem]
+
+
+class MealLogRequest(BaseModel):
+    weekly_log: List[DishDay]
+    demographics: Demographics
+    model: str = Field("auto", description="auto | xgboost | transformer | or an exact model name")
+    lang: str = Field("en", description="en | my")
+
+
+class SearchRequest(BaseModel):
+    query: Optional[str] = None
+    category: Optional[str] = None
+    limit: int = Field(10, ge=1, le=50)
+
+
+class LookupRequest(BaseModel):
+    dish_name: str
+
+
+class AlternativesRequest(BaseModel):
+    dish_name: str
+    condition: str = Field("both", description="diabetes | hypertension | both")
+    n_results: int = Field(5, ge=1, le=20)
+    lang: str = Field("en", description="en | my")
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+    full_name: str = Field("", max_length=120)
+    language: str = Field("en", description="en | my")
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    password: str = Field(..., min_length=1, max_length=128)
+
+
+class LanguageRequest(BaseModel):
+    language: str = Field(..., description="en | my")
+
+
+def to_dict(m):
+    return m.model_dump() if hasattr(m, "model_dump") else m.dict()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  HELPER FUNCTIONS
+#  INFERENCE
 # ══════════════════════════════════════════════════════════════════════════════
-
-def risk_level(prob: float, thresh: float) -> str:
-    if prob >= 0.70:     return "High"
-    if prob >= thresh:   return "Moderate"
-    return "Low"
-
-
-def generate_advice(dm_prob: float, htn_prob: float,
-                    dm_thresh: float, htn_thresh: float,
-                    avg_nutrients: dict) -> List[str]:
-    """Generate actionable dietary advice based on risk scores and nutrient patterns."""
-    advice = []
-
-    # Diabetes-specific
-    if dm_prob >= dm_thresh:
-        if avg_nutrients.get("sugar_g", 0) > 50:
-            advice.append("🍬 Reduce sugar intake — your daily average appears high. "
-                          "Replace white rice with brown rice or brown rice + vegetables.")
-        if avg_nutrients.get("carbs_g", 0) > 300:
-            advice.append("🍚 Lower refined carbohydrate intake. "
-                          "Try replacing Mohinga or Shan noodles with tofu or egg-based dishes.")
-        if avg_nutrients.get("fiber_g", 0) < 15:
-            advice.append("🥦 Increase dietary fiber. Add Pennywort Salad (မြစ်ဆင်းသုပ်) "
-                          "or Tomato Salad (ခရမ်းချဉ်သုပ်) to your daily meals.")
-        if avg_nutrients.get("alcohol_g", 0) > 10:
-            advice.append("🍺 Reduce alcohol consumption — it directly raises blood glucose.")
-
-    # Hypertension-specific
-    if htn_prob >= htn_thresh:
-        if avg_nutrients.get("sodium_mg", 0) > 2300:
-            advice.append("🧂 Reduce sodium — your intake appears above the safe limit "
-                          "(2300mg/day). Avoid Ngapi (ငပိ), Balachaung, and excess fish sauce.")
-        if avg_nutrients.get("potassium_mg", 0) < 2000:
-            advice.append("🍌 Increase potassium — it counteracts sodium's effect on blood pressure. "
-                          "Eat more bananas, roselle leaves (ကြက်ပျောရွက်), and long beans.")
-        if avg_nutrients.get("sat_fat_g", 0) > 20:
-            advice.append("🥩 Reduce saturated fat. Choose steamed fish (ငါးပေါင်း) "
-                          "over pork belly (ဝက်သားဟင်း) where possible.")
-
-    # Both high
-    if dm_prob >= dm_thresh and htn_prob >= htn_thresh:
-        advice.append("⚠️ Both diabetes and hypertension risk are elevated. "
-                      "A structured dietary change is strongly recommended. "
-                      "Consider consulting a healthcare professional.")
-
-    # General wellness
-    if dm_prob < dm_thresh and htn_prob < htn_thresh:
-        advice.append("✅ Your current dietary pattern shows low risk for both conditions. "
-                      "Maintain a balanced diet with plenty of vegetables and moderate sodium.")
-
-    if not advice:
-        advice.append("📋 Continue monitoring your dietary intake and maintain regular meals.")
-
-    return advice
+def weekly_matrix(days: List[dict]) -> np.ndarray:
+    """(7, 20) in raw units.  Missing -> NaN.  Fewer than 7 days: the logged days are cycled."""
+    rows = []
+    for i in range(C.SEQ_LEN):
+        d = days[i % len(days)]
+        rows.append([np.nan if d.get(f) is None else float(d[f]) for f in C.NUTRIENTS])
+    return np.array(rows, dtype=np.float64)
 
 
-def nutrients_from_daily(d: DailyNutrients) -> dict:
-    return {f: getattr(d, f) for f in NUTRIENT_FEATURES}
+def available(task: str) -> List[str]:
+    out = [n for n in S.tab if task in S.cal.get(n, {})]
+    if S.transformer is not None and task in S.cal.get("transformer_v2", {}):
+        out.append("transformer_v2")
+    return out
 
 
-def avg_nutrients_from_log(weekly_log: List[DailyNutrients]) -> dict:
-    keys = NUTRIENT_FEATURES
-    sums = {k: 0.0 for k in keys}
-    n    = len(weekly_log)
-    for day in weekly_log:
-        for k in keys:
-            sums[k] += getattr(day, k)
-    return {k: sums[k] / n for k in keys}
+def pick_engine(requested: str, task: str) -> str:
+    avail = available(task)
+    if not avail:
+        raise HTTPException(503, "No model is loaded. Train the models, run compare_models.py, "
+                                 "and check /health.")
+    if requested and requested != "auto":
+        if requested in avail:
+            return requested
+        for cand in ALIASES.get(requested, []):
+            if cand in avail:
+                return cand
+        raise HTTPException(400, f"Model '{requested}' is not available for {task}. Available: {avail}")
+    if DEFAULT_MODEL.get(task) in avail:
+        return DEFAULT_MODEL[task]
+    chosen = (S.final or {}).get(task, {}).get("model")
+    if chosen in avail:
+        return chosen
+    for key in ("xgb_extended", "xgb_static_diet", "transformer_v2", "lr_static_diet"):
+        if key in avail:
+            return key
+    return avail[0]
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  INFERENCE ENGINE
-# ══════════════════════════════════════════════════════════════════════════════
-
-def predict_transformer(weekly_log: List[DailyNutrients],
-                        demographics: Demographics) -> dict:
-    if store._transformer is None:
-        raise HTTPException(503, "NutrientTransformer not loaded. Run Stage 2 training first.")
-
-    preps  = store._transformer_preps
-    thresh = store._transformer_thresh
-    nut_imp = preps["nut_imp"]; nut_scl = preps["nut_scl"]
-    sta_imp = preps["sta_imp"]; sta_scl = preps["sta_scl"]
-    static_cols = preps.get("static_features",
-                             ["age","gender","race_ethnicity","bmi","waist_cm","poverty_ratio"])
-
-    # Build sequence (7, 20)
-    seq_raw = np.zeros((1, SEQ_LEN, N_NUTRIENTS), dtype=np.float32)
-    for d_idx, day in enumerate(weekly_log[:SEQ_LEN]):
-        seq_raw[0, d_idx] = day.to_array()
-
-    flat     = seq_raw.reshape(-1, N_NUTRIENTS)
-    flat_n   = nut_scl.transform(nut_imp.transform(flat))
-    seq_norm = flat_n.reshape(1, SEQ_LEN, N_NUTRIENTS)
-
-    dem_dict = demographics.dict()
-    sta_raw  = np.array([[dem_dict.get(f, 0.0) for f in static_cols]], dtype=np.float32)
-    sta_norm = sta_scl.transform(sta_imp.transform(sta_raw))
-
-    seq_t = torch.tensor(seq_norm, dtype=torch.float32).to(DEVICE)
-    sta_t = torch.tensor(sta_norm, dtype=torch.float32).to(DEVICE)
-
-    with torch.no_grad():
-        dm_p, htn_p = store._transformer(seq_t, sta_t)
-
-    # Quick IG attribution (fast, 20 steps)
-    def quick_ig(target_idx):
-        baseline = torch.zeros_like(seq_t)
-        grad_sum = torch.zeros_like(seq_t)
-        for alpha in torch.linspace(0, 1, 20):
-            interp = (baseline + alpha * (seq_t - baseline)).requires_grad_(True)
-            dm_out, htn_out = store._transformer(interp, sta_t)
-            out = (dm_out if target_idx == 0 else htn_out).sum()
-            out.backward()
-            grad_sum = grad_sum + interp.grad
-        avg_grads = grad_sum / 20
-        attr = ((seq_t - baseline) * avg_grads).detach().cpu().numpy()
-        return np.abs(attr[0]).mean(axis=0)   # (20,)
-
-    dm_importance  = quick_ig(0)
-    htn_importance = quick_ig(1)
-
-    def top_drivers(importance, n=3):
-        idx = np.argsort(importance)[::-1][:n]
-        return [{"nutrient": NUTRIENT_FEATURES[i],
-                 "attribution": round(float(importance[i]), 5)} for i in idx]
-
-    dm_thresh_val  = thresh.get("diabetes",     0.35)
-    htn_thresh_val = thresh.get("hypertension", 0.40)
-
-    return {
-        "model_used": "NutrientTransformer",
-        "dm_prob":    float(dm_p[0]),
-        "htn_prob":   float(htn_p[0]),
-        "dm_thresh":  dm_thresh_val,
-        "htn_thresh": htn_thresh_val,
-        "dm_drivers":  top_drivers(dm_importance),
-        "htn_drivers": top_drivers(htn_importance),
-    }
+def risk_level(p: float, thr: float, high: Optional[float] = None) -> str:
+    """Low < alert threshold (Youden) <= Elevated < high threshold (90% specificity) <= High."""
+    if p < thr:
+        return "Low"
+    if high is None:                                   # older artefacts without a high threshold
+        high = thr + (1.0 - thr) / 2.0
+    return "Elevated" if p < max(high, thr + 0.02) else "High"
 
 
-def predict_xgboost(weekly_log: List[DailyNutrients],
-                    demographics: Demographics) -> dict:
-    if store._xgb_dm is None or store._xgb_htn is None:
-        raise HTTPException(503, "XGBoost models not loaded. Run Stage 1 training first.")
+def effect(v: float) -> str:
+    return "raises risk" if v > 0 else "lowers risk"
 
-    avg = avg_nutrients_from_log(weekly_log)
-    dem = demographics.dict()
-    cal = max(avg.get("calories", 1), 1)
 
-    row = {
-        "age":             dem.get("age", 45),
-        "gender":          dem.get("gender", 1),
-        "race_ethnicity":  dem.get("race_ethnicity", 6),
-        "education":       dem.get("education", 3),
-        "poverty_ratio":   dem.get("poverty_ratio", 2.0),
-        "bmi":             dem.get("bmi", 25.0),
-        "waist_cm":        dem.get("waist_cm", 85.0),
-        "weight_kg":       dem.get("weight_kg") or dem.get("bmi",25) * ((dem.get("height_cm",165)/100)**2),
-        "height_cm":       dem.get("height_cm", 165.0),
-        **{f"{k}_avg": v for k, v in avg.items()},
-        "carb_pct_cal":    (avg.get("carbs_g",0)*4) / cal,
-        "fat_pct_cal":     (avg.get("total_fat_g",0)*9) / cal,
-        "protein_pct_cal": (avg.get("protein_g",0)*4) / cal,
-        "na_k_ratio":      avg.get("sodium_mg",0) / max(avg.get("potassium_mg",1), 1),
-    }
+def nan_mean_columns(weekly: np.ndarray) -> Dict[str, float]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return {n: float(np.nanmean(weekly[:, j])) for j, n in enumerate(C.NUTRIENTS)}
 
-    df = pd.DataFrame([row])
-    available_cols = [c for c in XGB_FEATURE_COLS if c in df.columns]
-    for c in XGB_FEATURE_COLS:
-        if c not in df.columns:
-            df[c] = 0.0
 
-    dm_prep  = store._xgb_dm_prep
-    htn_prep = store._xgb_htn_prep
-    thresh   = store._xgb_thresh or {}
+def person_frame(weekly: np.ndarray, demo: dict) -> pd.DataFrame:
+    """One-row frame with the same columns as the training CSV (+ diet_missing)."""
+    avg = nan_mean_columns(weekly)
+    row = {k: (np.nan if demo.get(k) is None else float(demo[k]))
+           for k in ("age", "gender", "race_ethnicity", "education", "poverty_ratio",
+                     "bmi", "waist_cm", "weight_kg", "height_cm")}
+    for n, v in avg.items():
+        row[f"{n}_avg"] = v
+    cal = avg["calories"]
+    ok = not math.isnan(cal) and cal > 0
+    row["carb_pct_cal"] = avg["carbs_g"] * 4 / cal if ok else np.nan
+    row["fat_pct_cal"] = avg["total_fat_g"] * 9 / cal if ok else np.nan
+    row["protein_pct_cal"] = avg["protein_g"] * 4 / cal if ok else np.nan
+    pot = avg["potassium_mg"]
+    row["na_k_ratio"] = avg["sodium_mg"] / pot if (not math.isnan(pot) and pot > 0) else np.nan
+    # When the models were trained only on people WITH a diet record (C.DROP_NO_DIET), this flag
+    # is constant 0 in training.  Sending 1 would feed the networks an input they never learned
+    # (random weights), so it stays 0; missing nutrients are median-imputed and reported in notes.
+    row["diet_missing"] = 0 if C.DROP_NO_DIET else int(any(math.isnan(v) for v in avg.values()))
+    return pd.DataFrame([row])
 
-    X_dm  = dm_prep.transform(df[XGB_FEATURE_COLS])
-    X_htn = htn_prep.transform(df[XGB_FEATURE_COLS])
 
-    dm_prob  = float(store._xgb_dm.predict_proba(X_dm)[0][1])
-    htn_prob = float(store._xgb_htn.predict_proba(X_htn)[0][1])
+def calibrate(name: str, task: str, raw: float) -> float:
+    return float(S.cal[name][task]["isotonic"].predict([raw])[0])
 
-    dm_thresh_val  = thresh.get("diabetes",     0.35)
-    htn_thresh_val = thresh.get("hypertension", 0.40)
 
-    # SHAP feature importance (top 3)
+def score_tabular(name: str, task: str, df_row: pd.DataFrame):
+    b = S.tab[name]
+    X, feats = S.prep_tab.tabular(df_row, b["kind"])
+    model = b["models"][task]
+    raw = float(model.predict_proba(X)[0, 1])
+    drivers, method = [], "calibrated probability"
     try:
-        import shap
-        dm_exp  = shap.TreeExplainer(store._xgb_dm)
-        htn_exp = shap.TreeExplainer(store._xgb_htn)
-        dm_sv   = dm_exp.shap_values(X_dm)[0]
-        htn_sv  = htn_exp.shap_values(X_htn)[0]
-        dm_top3  = sorted(zip(XGB_FEATURE_COLS, np.abs(dm_sv).tolist()),
-                          key=lambda x: x[1], reverse=True)[:3]
-        htn_top3 = sorted(zip(XGB_FEATURE_COLS, np.abs(htn_sv).tolist()),
-                          key=lambda x: x[1], reverse=True)[:3]
-        dm_drivers  = [{"nutrient": n, "attribution": round(v,5)} for n,v in dm_top3]
-        htn_drivers = [{"nutrient": n, "attribution": round(v,5)} for n,v in htn_top3]
+        if task in b["explainers"]:
+            sv = b["explainers"][task].shap_values(X)
+            sv = np.asarray(sv[-1] if isinstance(sv, list) else sv).reshape(-1)
+            method = "SHAP (log-odds)"
+        elif name.startswith("lr"):
+            sv = model.coef_[0] * X[0]
+            method = "coefficient x value (log-odds)"
+        else:
+            sv = None
+        if sv is not None:
+            for i in np.argsort(-np.abs(sv))[:3]:
+                drivers.append({"feature": feats[i], "contribution": round(float(sv[i]), 4),
+                                "effect": effect(sv[i])})
     except Exception:
-        dm_drivers  = []
-        htn_drivers = []
-
-    return {
-        "model_used":  "XGBoost",
-        "dm_prob":     dm_prob,
-        "htn_prob":    htn_prob,
-        "dm_thresh":   dm_thresh_val,
-        "htn_thresh":  htn_thresh_val,
-        "dm_drivers":  dm_drivers,
-        "htn_drivers": htn_drivers,
-    }
+        drivers = []
+    return calibrate(name, task, raw), drivers, method
 
 
-def ensemble_predict(weekly_log, demographics):
-    """Average Transformer and XGBoost probabilities."""
-    tf_res  = predict_transformer(weekly_log, demographics)
-    xgb_res = predict_xgboost(weekly_log, demographics)
-
-    dm_prob  = (tf_res["dm_prob"]  + xgb_res["dm_prob"])  / 2
-    htn_prob = (tf_res["htn_prob"] + xgb_res["htn_prob"]) / 2
-
-    return {
-        "model_used":  "Ensemble (Transformer + XGBoost)",
-        "dm_prob":     dm_prob,
-        "htn_prob":    htn_prob,
-        "dm_thresh":   tf_res["dm_thresh"],
-        "htn_thresh":  tf_res["htn_thresh"],
-        "dm_drivers":  tf_res["dm_drivers"],
-        "htn_drivers": tf_res["htn_drivers"],
-    }
+def score_transformer(task: str, weekly: np.ndarray, df_row: pd.DataFrame):
+    b = S.transformer
+    prep, model = b["prep"], b["model"]
+    week = C.fill_week(weekly, prep.nut_median)                 # NaN -> mean of other days / median
+    seq = prep.scale_nutrients(week[None])                      # (1, 7, 20)
+    sta = prep.static(df_row)
+    d, h = M.predict_logits(model, seq, sta, DEVICE)
+    raw = float(M.sigmoid((d if task == "diabetes" else h))[0])
+    attr = M.integrated_gradients(model, seq, sta, task, steps=24, device=DEVICE)[0].sum(axis=0)
+    never = np.isnan(weekly).all(axis=0)
+    attr = np.where(never, 0.0, attr)                           # a blank nutrient cannot be a driver
+    drivers = [{"feature": C.NUTRIENTS[i], "contribution": round(float(attr[i]), 4),
+                "effect": effect(attr[i])} for i in np.argsort(-np.abs(attr))[:3]]
+    return calibrate("transformer_v2", task, raw), drivers, \
+        "Integrated Gradients (logit vs an average diet)"
 
 
-def build_prediction_response(result: dict,
-                               weekly_log: List[DailyNutrients],
-                               start_t: float) -> PredictionResponse:
-    avg = avg_nutrients_from_log(weekly_log)
-    advice = generate_advice(
-        result["dm_prob"], result["htn_prob"],
-        result["dm_thresh"], result["htn_thresh"], avg
-    )
-    return PredictionResponse(
-        model_used=result["model_used"],
-        diabetes=RiskScore(
-            probability=round(result["dm_prob"], 4),
-            risk_class=int(result["dm_prob"] >= result["dm_thresh"]),
-            threshold=round(result["dm_thresh"], 4),
-            risk_level=risk_level(result["dm_prob"], result["dm_thresh"]),
-            top_drivers=result["dm_drivers"],
-        ),
-        hypertension=RiskScore(
-            probability=round(result["htn_prob"], 4),
-            risk_class=int(result["htn_prob"] >= result["htn_thresh"]),
-            threshold=round(result["htn_thresh"], 4),
-            risk_level=risk_level(result["htn_prob"], result["htn_thresh"]),
-            top_drivers=result["htn_drivers"],
-        ),
-        advice=advice,
-        timestamp=datetime.now().isoformat(),
-        inference_ms=round((time.time() - start_t) * 1000, 1),
-    )
+def build_advice(lang: str, avg: dict, dm_pos: bool, htn_pos: bool) -> List[str]:
+    return L.advice(lang, avg, dm_pos, htn_pos)
+
+
+def diet_check(lang: str, avg: dict) -> List[dict]:
+    return L.diet_check(lang, avg)
+
+
+def run_prediction(days: List[dict], demo: dict, requested: str, *, lang: str = "en",
+                   eaten: Optional[List[str]] = None, user: Optional[dict] = None,
+                   mode: str = "nutrients", weekly_log: Optional[list] = None) -> PredictResponse:
+    t0 = time.time()
+    lang = L.normalize(lang)
+    if not 1 <= len(days) <= C.SEQ_LEN:
+        raise HTTPException(422, "weekly_log must contain between 1 and 7 days.")
+    if demo.get("weight_kg") is None and demo.get("height_cm"):
+        demo["weight_kg"] = demo["bmi"] * (demo["height_cm"] / 100.0) ** 2
+
+    weekly = weekly_matrix(days)
+    notes: List[str] = []
+    given = int(np.sum(~np.isnan(weekly).all(axis=0)))
+    if given < len(C.NUTRIENTS):
+        key = "imputed" if C.DROP_NO_DIET else "imputed_flagged"
+        notes.append(L.note(lang, key, given=given, total=len(C.NUTRIENTS)))
+    if len(days) < C.SEQ_LEN:
+        notes.append(L.note(lang, "days_repeated", n=len(days)))
+    avg = nan_mean_columns(weekly)
+    cal = avg["calories"]
+    if not math.isnan(cal) and (cal < 1000 or cal > 5000):
+        notes.append(L.note(lang, "intake_unusual", v=cal))
+
+    df_row = person_frame(weekly, demo)
+    results = {}
+    for task in TASKS:
+        engine = pick_engine(requested, task)
+        if engine == "transformer_v2":
+            prob, drivers, method = score_transformer(task, weekly, df_row)
+        else:
+            prob, drivers, method = score_tabular(engine, task, df_row)
+        thr = float(S.cal[engine][task]["threshold"])
+        high = S.cal[engine][task].get("high_threshold")
+        level = risk_level(prob, thr, high)
+        results[task] = TaskResult(
+            engine=engine, probability=round(prob, 4), threshold=round(thr, 4),
+            high_threshold=None if high is None else round(max(float(high), thr + 0.02), 4),
+            screening_positive=bool(prob >= thr), risk_level=level,
+            risk_level_label=L.risk_label(lang, level), method=method, top_drivers=drivers)
+    dm_pos = results["diabetes"].screening_positive
+    htn_pos = results["hypertension"].screening_positive
+    dc = diet_check(lang, avg)
+    advice = build_advice(lang, avg, dm_pos, htn_pos)
+
+    recommendations: List[dict] = []
+    swaps: List[dict] = []
+    if S.cuisine is not None and not S.cuisine.empty:
+        user_key = (str(user["id"]) if user else
+                    f"{demo.get('age')}-{demo.get('gender')}-{demo.get('bmi')}-{demo.get('waist_cm')}")
+        res_dict = {t: to_dict(results[t]) for t in TASKS}
+        try:
+            recommendations = R.recommend(
+                S.cuisine, avg=avg, diet_items=dc, results=res_dict, eaten=eaten,
+                lang=lang, user_key=user_key, dm_pos=dm_pos, htn_pos=htn_pos, n=6)
+            swaps = R.suggest_swaps(
+                S.cuisine, eaten=eaten, avg=avg, diet_items=dc, results=res_dict,
+                lang=lang, user_key=user_key, dm_pos=dm_pos, htn_pos=htn_pos, n=3)
+        except Exception as exc:                        # noqa: BLE001 - never fail a prediction
+            notes.append(f"Recommendations unavailable: {type(exc).__name__}")
+
+    result = PredictResponse(
+        diabetes=results["diabetes"], hypertension=results["hypertension"],
+        advice=advice, notes=notes, diet_check=dc, recommendations=recommendations,
+        swaps=swaps, disclaimer=DISCLAIMER,
+        timestamp=datetime.now().isoformat(timespec="seconds"),
+        inference_ms=round((time.time() - t0) * 1000, 1))
+
+    if user:
+        try:
+            payload = result.model_dump() if hasattr(result, "model_dump") else result.dict()
+            result.history_id = db.add_screening(
+                int(user["id"]), mode=mode, model=requested, language=lang,
+                demographics=demo, daily_nutrients=days, weekly_log=weekly_log,
+                response=payload, recommendations=recommendations,
+                inference_ms=result.inference_ms)
+            result.notes.append(L.note(lang, "saved"))
+        except db.DBUnavailable as exc:
+            result.notes.append(f"History not saved: {exc}")
+    return result
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  FASTAPI APP
+#  CUISINE HELPERS
 # ══════════════════════════════════════════════════════════════════════════════
-
-app = FastAPI(
-    title="Diet-Based Risk Prediction API",
-    description=(
-        "Predicts short-term diabetes and hypertension risk from dietary intake. "
-        "Supports Burmese cuisine via myanmar_cuisine_nutrition_full.csv. "
-        "Models: NutrientTransformer (deep learning) + XGBoost (baseline). "
-        "⚠️ NOT a clinical diagnostic tool."
-    ),
-    version="2.0.0",
-    docs_url="/docs",
-    redoc_url="/redoc",
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+def need_cuisine() -> pd.DataFrame:
+    if S.cuisine is None or S.cuisine.empty:
+        raise HTTPException(503, "Cuisine table not loaded (myanmar_cuisine*.csv not found).")
+    return S.cuisine
 
 
-@app.on_event("startup")
-async def startup_event():
-    store.load_all()
+def find_dish(name: str) -> Optional[pd.Series]:
+    df = need_cuisine()
+    q = name.strip().lower()
+    hit = df[df["_en"] == q]
+    if hit.empty and "dish_name_burmese" in df.columns:
+        hit = df[df["dish_name_burmese"].astype(str).str.strip() == name.strip()]
+    if hit.empty:
+        hit = df[df["_en"].str.contains(q, regex=False, na=False)]
+    return None if hit.empty else hit.iloc[0]
+
+
+def clean_records(df: pd.DataFrame) -> List[dict]:
+    return df.astype(object).where(df.notnull(), None).to_dict(orient="records")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  ENDPOINTS
+#  APP
 # ══════════════════════════════════════════════════════════════════════════════
+app = FastAPI(title="Diet-based diabetes / hypertension screening API", version="4.0.0",
+              description=DISCLAIMER, lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+if os.path.isdir(WEB_DIR):
+    app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
+
+
+@app.get("/", include_in_schema=False)
+def webapp():
+    index = os.path.join(WEB_DIR, "index.html")
+    if os.path.isfile(index):
+        return FileResponse(index)
+    return {"message": "Diet risk API is running. Open /docs for the API."}
+
 
 @app.get("/health", tags=["System"])
-def health_check():
-    """API health check and model availability status."""
+def health():
     return {
-        "status":      "ok",
-        "timestamp":   datetime.now().isoformat(),
-        "device":      str(DEVICE),
-        "models": {
-            "transformer": store._transformer is not None,
-            "xgboost":     store._xgb_dm is not None,
-            "cuisine_db":  store._cuisine_df is not None and len(store._cuisine_df) > 0,
-        },
-        "cuisine_dishes": len(store._cuisine_df) if store._cuisine_df is not None else 0,
-    }
-
-
-@app.post("/predict/weekly-log", response_model=PredictionResponse, tags=["Prediction"])
-def predict_weekly_log(request: WeeklyLogRequest):
-    """
-    Predict diabetes and hypertension risk from a 7-day meal log.
-
-    - **weekly_log**: List of 1-7 daily nutrient intake dicts (padded to 7 if shorter)
-    - **demographics**: Age, gender, BMI, waist circumference, etc.
-    - **model**: 'transformer' (default), 'xgboost', or 'ensemble'
-
-    Returns calibrated probabilities, risk levels, top contributing nutrients,
-    and personalised dietary advice.
-    """
-    start_t = time.time()
-
-    model_key = request.model.lower()
-    if model_key == "transformer":
-        result = predict_transformer(request.weekly_log, request.demographics)
-    elif model_key == "xgboost":
-        result = predict_xgboost(request.weekly_log, request.demographics)
-    elif model_key == "ensemble":
-        result = ensemble_predict(request.weekly_log, request.demographics)
-    else:
-        raise HTTPException(400, f"Unknown model '{request.model}'. "
-                                  "Choose 'transformer', 'xgboost', or 'ensemble'.")
-
-    return build_prediction_response(result, request.weekly_log, start_t)
-
-
-@app.post("/predict/single-day", response_model=PredictionResponse, tags=["Prediction"])
-def predict_single_day(request: SingleDayRequest):
-    """
-    Quick risk prediction from a single day's nutrition (replicated to 7 days).
-    Useful for fast screening without a full weekly log.
-    """
-    start_t = time.time()
-    weekly_log = [request.daily_nutrients] * SEQ_LEN
-
-    model_key = request.model.lower()
-    if model_key == "transformer":
-        result = predict_transformer(weekly_log, request.demographics)
-    else:
-        result = predict_xgboost(weekly_log, request.demographics)
-
-    return build_prediction_response(result, weekly_log, start_t)
-
-
-@app.post("/cuisine/lookup", response_model=NutritionFacts, tags=["Cuisine"])
-def cuisine_lookup(request: CuisineLookupRequest):
-    """
-    Look up nutritional facts for a dish by exact name (English or Burmese).
-    Returns full macro/micronutrient profile for use in meal logging.
-    """
-    if store._cuisine_df is None or len(store._cuisine_df) == 0:
-        raise HTTPException(503, "Cuisine database not loaded.")
-
-    query = request.dish_name.strip().lower()
-    df    = store._cuisine_df
-
-    # Exact match first
-    mask = df["dish_name"].str.lower().str.strip() == query
-    if not mask.any() and "dish_name_burmese" in df.columns:
-        mask = df["dish_name_burmese"].str.strip() == request.dish_name.strip()
-
-    if not mask.any():
-        # Fuzzy: contains
-        mask = df["dish_name"].str.lower().str.contains(query, na=False)
-
-    if not mask.any():
-        raise HTTPException(404, f"Dish '{request.dish_name}' not found. "
-                                  "Try /cuisine/search to find similar dishes.")
-
-    row = df[mask].iloc[0].to_dict()
-    return NutritionFacts(**{k: row.get(k) for k in NutritionFacts.__fields__})
-
-
-@app.post("/cuisine/search", tags=["Cuisine"])
-def cuisine_search(request: CuisineSearchRequest):
-    """
-    Search dishes by name keyword and/or category.
-    Returns a list of matching dishes with key nutritional info.
-    """
-    if store._cuisine_df is None or len(store._cuisine_df) == 0:
-        raise HTTPException(503, "Cuisine database not loaded.")
-
-    df = store._cuisine_df.copy()
-
-    if request.category:
-        df = df[df["category"].str.lower() == request.category.lower()]
-
-    if request.query:
-        q    = request.query.lower()
-        mask = (df["dish_name"].str.lower().str.contains(q, na=False) |
-                df.get("dish_name_burmese", pd.Series([""])).str.contains(
-                    request.query, na=False) |
-                df.get("notes", pd.Series([""])).str.lower().str.contains(q, na=False))
-        df = df[mask]
-
-    df = df.head(request.limit)
-    cols = ["dish_name", "dish_name_burmese", "category",
-            "calories_kcal", "carbs_g", "protein_g", "sodium_mg",
-            "glycemic_index", "fried_ratio", "notes"]
-    cols = [c for c in cols if c in df.columns]
-    return df[cols].fillna("").to_dict(orient="records")
-
-
-@app.get("/cuisine/categories", tags=["Cuisine"])
-def cuisine_categories():
-    """List all available dish categories and dish counts."""
-    if store._cuisine_df is None or len(store._cuisine_df) == 0:
-        raise HTTPException(503, "Cuisine database not loaded.")
-    counts = store._cuisine_df["category"].value_counts().to_dict()
-    return {
-        "total_dishes": len(store._cuisine_df),
-        "categories":   counts,
-    }
-
-
-@app.post("/recommend/alternatives", tags=["Recommendations"])
-def recommend_alternatives(request: AlternativesRequest):
-    """
-    Given a dish name, return healthier alternatives from the cuisine database
-    optimised for reducing diabetes or hypertension risk.
-
-    Scoring logic:
-    - diabetes   : lower sugar, lower GI, higher fiber
-    - hypertension: lower sodium, higher potassium
-    - both       : combined score
-    """
-    if store._cuisine_df is None or len(store._cuisine_df) == 0:
-        raise HTTPException(503, "Cuisine database not loaded.")
-
-    df = store._cuisine_df.copy()
-    query = request.dish_name.strip().lower()
-    mask  = df["dish_name"].str.lower().str.strip() == query
-    if not mask.any():
-        raise HTTPException(404, f"Dish '{request.dish_name}' not found.")
-
-    source    = df[mask].iloc[0]
-    same_cat  = df["category"] == source["category"]
-
-    # Exclude the dish itself
-    candidates = df[same_cat & ~mask].copy()
-    if len(candidates) == 0:
-        candidates = df[~mask].copy()
-
-    # Normalise scoring columns to 0-1
-    def norm_col(col):
-        if col not in candidates.columns:
-            return pd.Series(0.0, index=candidates.index)
-        mn, mx = candidates[col].min(), candidates[col].max()
-        if mx == mn:
-            return pd.Series(0.5, index=candidates.index)
-        return (candidates[col] - mn) / (mx - mn)
-
-    cond = request.condition.lower()
-    if cond == "diabetes":
-        # Lower sugar, lower GI, higher fiber → better
-        candidates["score"] = (
-            (1 - norm_col("sugar_g"))      * 0.35 +
-            (1 - norm_col("glycemic_index")) * 0.35 +
-            norm_col("fiber_g")              * 0.20 +
-            (1 - norm_col("fried_ratio"))    * 0.10
-        )
-    elif cond == "hypertension":
-        # Lower sodium, higher potassium → better
-        candidates["score"] = (
-            (1 - norm_col("sodium_mg"))    * 0.45 +
-            norm_col("potassium_mg")       * 0.35 +
-            (1 - norm_col("sat_fat_g"))    * 0.10 +
-            norm_col("veg_ratio")          * 0.10
-        )
-    else:  # both
-        candidates["score"] = (
-            (1 - norm_col("sugar_g"))        * 0.20 +
-            (1 - norm_col("glycemic_index"))  * 0.20 +
-            (1 - norm_col("sodium_mg"))       * 0.25 +
-            norm_col("potassium_mg")          * 0.15 +
-            norm_col("fiber_g")               * 0.10 +
-            norm_col("veg_ratio")             * 0.05 +
-            (1 - norm_col("fried_ratio"))     * 0.05
-        )
-
-    top = candidates.nlargest(request.n_results, "score")
-    cols = ["dish_name","dish_name_burmese","category","calories_kcal",
-            "sugar_g","sodium_mg","fiber_g","glycemic_index","veg_ratio","notes","score"]
-    cols = [c for c in cols if c in top.columns]
-
-    return {
-        "original_dish": request.dish_name,
-        "optimised_for": request.condition,
-        "alternatives":  top[cols].round(3).fillna("").to_dict(orient="records"),
+        "status": "ok" if any(available(t) for t in TASKS) else "no models loaded",
+        "device": DEVICE,
+        "available_models": {t: available(t) for t in TASKS},
+        "default_model": {t: (pick_engine("auto", t) if available(t) else None) for t in TASKS},
+        "cuisine_dishes": 0 if S.cuisine is None else int(len(S.cuisine)),
+        "database": db.status(),
+        "languages": list(L.LANGUAGES),
+        "problems": S.problems,
     }
 
 
 @app.get("/model/info", tags=["System"])
 def model_info():
-    """Return the model card and training details."""
-    if store._model_card:
-        return store._model_card
+    card = os.path.join(C.DIRS["models"], "transformer_v2_card.json")
+    return {"final_config": S.final,
+            "loaded_transformer": S.transformer is not None,
+            "loaded_tabular": list(S.tab.keys()),
+            "transformer_card": (json.load(open(card, encoding="utf-8"))
+                                 if os.path.exists(card) else None)}
+
+
+@app.get("/meta", tags=["System"])
+def meta():
+    """Everything the UI needs to render the forms."""
     return {
-        "message": "Model card not found. Train the models first.",
-        "transformer_ready": store._transformer is not None,
-        "xgboost_ready":     store._xgb_dm is not None,
+        "nutrients": [{"key": k, "label": NUTRIENT_META.get(k, (k, ""))[0],
+                       "unit": NUTRIENT_META.get(k, (k, ""))[1]}
+                      for k in C.NUTRIENTS],
+        "static_features": STATIC_FEATURES,
+        "seq_len": C.SEQ_LEN,
+        "cuisine_available": S.cuisine is not None,
+        "available_models": {t: available(t) for t in TASKS},
+        "disclaimer": DISCLAIMER,
+        "languages": list(L.LANGUAGES),
+        "database": db.status(),
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  AUTH  (sign up / sign in / profile / language)
+# ══════════════════════════════════════════════════════════════════════════════
+def _valid_email(email: str) -> bool:
+    email = (email or "").strip()
+    return "@" in email and "." in email.rsplit("@", 1)[-1] and " " not in email
+
+
+@app.post("/auth/register", tags=["Account"])
+def auth_register(req: RegisterRequest):
+    """Create an account and return a bearer token."""
+    email = req.email.strip().lower()
+    if not _valid_email(email):
+        raise HTTPException(422, "Please enter a valid email address.")
+    try:
+        user_id = db.create_user(email, req.full_name, auth.hash_password(req.password),
+                                 language=req.language)
+    except db.DuplicateEmail:
+        raise HTTPException(409, "An account with this email already exists. Try signing in.")
+    except db.DBUnavailable as exc:
+        raise HTTPException(503, f"Account service unavailable: {exc}")
+    row = db.get_user_by_id(user_id)
+    db.touch_last_login(user_id)
+    user = db.public_user(row)
+    return {"token": auth.create_access_token(user_id, email), "token_type": "bearer",
+            "user": user}
+
+
+@app.post("/auth/login", tags=["Account"])
+def auth_login(req: LoginRequest):
+    """Sign in with email + password."""
+    email = req.email.strip().lower()
+    try:
+        row = db.get_user_by_email(email)
+    except db.DBUnavailable as exc:
+        raise HTTPException(503, f"Account service unavailable: {exc}")
+    if not row or not auth.verify_password(req.password, row["password_hash"]):
+        raise HTTPException(401, "Incorrect email or password.")
+    db.touch_last_login(int(row["id"]))
+    user = db.public_user(row)
+    return {"token": auth.create_access_token(int(row["id"]), email), "token_type": "bearer",
+            "user": user}
+
+
+@app.get("/auth/me", tags=["Account"])
+def auth_me(user: dict = Depends(auth.current_user)):
+    return {"user": user}
+
+
+@app.put("/auth/language", tags=["Account"])
+def auth_language(req: LanguageRequest, user: dict = Depends(auth.current_user)):
+    try:
+        db.update_user_language(int(user["id"]), req.language)
+    except db.DBUnavailable as exc:
+        raise HTTPException(503, f"Account service unavailable: {exc}")
+    user = dict(user)
+    user["language"] = L.normalize(req.language)
+    return {"user": user}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  HISTORY  (per-user screening history)
+# ══════════════════════════════════════════════════════════════════════════════
+@app.get("/history", tags=["History"])
+def history_list(limit: int = 20, offset: int = 0, user: dict = Depends(auth.current_user)):
+    try:
+        return db.list_screenings(int(user["id"]), limit=limit, offset=offset)
+    except db.DBUnavailable as exc:
+        raise HTTPException(503, f"History service unavailable: {exc}")
+
+
+@app.get("/history/{history_id}", tags=["History"])
+def history_detail(history_id: int, user: dict = Depends(auth.current_user)):
+    try:
+        item = db.get_screening(int(user["id"]), history_id)
+    except db.DBUnavailable as exc:
+        raise HTTPException(503, f"History service unavailable: {exc}")
+    if not item:
+        raise HTTPException(404, "History entry not found.")
+    return item
+
+
+@app.delete("/history/{history_id}", tags=["History"])
+def history_delete(history_id: int, user: dict = Depends(auth.current_user)):
+    try:
+        ok = db.delete_screening(int(user["id"]), history_id)
+    except db.DBUnavailable as exc:
+        raise HTTPException(503, f"History service unavailable: {exc}")
+    if not ok:
+        raise HTTPException(404, "History entry not found.")
+    return {"ok": True, "deleted_id": history_id}
+
+
+@app.post("/predict/weekly-log", response_model=PredictResponse, tags=["Prediction"])
+def predict_weekly(req: WeeklyRequest, user: Optional[dict] = Depends(auth.optional_user)):
+    """1-7 days of nutrients (any nutrient may be null) + demographics -> screening result."""
+    days = [to_dict(d) for d in req.weekly_log]
+    return run_prediction(days, to_dict(req.demographics), req.model, lang=req.lang,
+                          user=user, mode="nutrients", weekly_log=days)
+
+
+@app.post("/predict/single-day", response_model=PredictResponse, tags=["Prediction"])
+def predict_single(req: SingleDayRequest, user: Optional[dict] = Depends(auth.optional_user)):
+    """One typical day, repeated for a week."""
+    days = [to_dict(req.daily_nutrients)]
+    return run_prediction(days, to_dict(req.demographics), req.model, lang=req.lang,
+                          user=user, mode="nutrients", weekly_log=days)
+
+
+@app.post("/predict/meal-log", tags=["Prediction"])
+def predict_meal_log(req: MealLogRequest, user: Optional[dict] = Depends(auth.optional_user)):
+    """A week of Burmese dish lists -> cuisine lookup -> nutrient totals -> screening result."""
+    if not 1 <= len(req.weekly_log) <= C.SEQ_LEN:
+        raise HTTPException(422, "weekly_log must contain between 1 and 7 days.")
+    lang = L.normalize(req.lang)
+    days, matched, not_found = [], [], []
+    for day in req.weekly_log:
+        totals = {f: None for f in C.NUTRIENTS}
+        for item in day.dishes:
+            row = find_dish(item.name)
+            if row is None:
+                not_found.append(item.name)
+                continue
+            matched.append(str(row["dish_name"]))
+            for col, feat in CUISINE_TO_NUTRIENT.items():
+                if col in row.index and pd.notna(row[col]):
+                    totals[feat] = (totals[feat] or 0.0) + float(row[col]) * item.servings
+        days.append(totals)
+    if not matched:
+        raise HTTPException(422, "None of the supplied dishes could be matched in the cuisine table. "
+                                 "Use /cuisine/search to find valid names.")
+    weekly_log = [to_dict(day) for day in req.weekly_log]
+    result = run_prediction(days, to_dict(req.demographics), req.model, lang=lang,
+                            eaten=matched, user=user, mode="meal", weekly_log=weekly_log)
+    if not_found:
+        result.notes.append(L.note(lang, "dishes_not_found", list=", ".join(not_found)))
+    if matched:
+        result.notes.append(L.note(lang, "dishes_matched", n=len(matched), d=len(days)))
+    return result
+
+
+@app.post("/cuisine/lookup", tags=["Cuisine"])
+def cuisine_lookup(req: LookupRequest):
+    row = find_dish(req.dish_name)
+    if row is None:
+        raise HTTPException(404, f"'{req.dish_name}' not found. Try /cuisine/search.")
+    out = {}
+    for k, v in row.drop(labels=["_en"], errors="ignore").to_dict().items():
+        if isinstance(v, float) and math.isnan(v):
+            v = None
+        elif hasattr(v, "item"):
+            v = v.item()
+        out[k] = v
+    return out
+
+
+@app.post("/cuisine/search", tags=["Cuisine"])
+def cuisine_search(req: SearchRequest):
+    df = need_cuisine()
+    if req.category:
+        df = df[df["category"].astype(str).str.lower() == req.category.lower()]
+    if req.query:
+        q = req.query.lower()
+        m = df["_en"].str.contains(q, regex=False, na=False)
+        if "dish_name_burmese" in df.columns:
+            m |= df["dish_name_burmese"].astype(str).str.contains(req.query, regex=False, na=False)
+        if "notes" in df.columns:
+            m |= df["notes"].astype(str).str.lower().str.contains(q, regex=False, na=False)
+        df = df[m]
+    cols = [c for c in ("dish_name", "dish_name_burmese", "category", "calories_kcal", "carbs_g",
+                        "protein_g", "sugar_g", "fiber_g", "sat_fat_g", "sodium_mg",
+                        "glycemic_index", "fried_ratio", "notes") if c in df.columns]
+    return clean_records(df[cols].head(req.limit))
+
+
+@app.get("/cuisine/categories", tags=["Cuisine"])
+def cuisine_categories():
+    df = need_cuisine()
+    return {"total_dishes": int(len(df)), "categories": df["category"].value_counts().to_dict()}
 
 
 @app.post("/cuisine/to-nutrients", tags=["Cuisine"])
-def dishes_to_daily_nutrients(dish_names: List[str]):
+def cuisine_to_nutrients(req: DishDay):
     """
-    Convert a list of dish names eaten in one day into a DailyNutrients object
-    (summed totals, scaled by serving size).
-    Useful for the meal logging interface.
+    Sum the dishes eaten in one day into the nutrient fields /predict expects.
+    Nutrients the cuisine table does not contain are returned as null (NOT zero).
     """
-    if store._cuisine_df is None:
-        raise HTTPException(503, "Cuisine database not loaded.")
-
-    df         = store._cuisine_df
-    totals     = {f: 0.0 for f in NUTRIENT_FEATURES}
-    not_found  = []
-
-    # Cuisine CSV column → NUTRIENT_FEATURES name mapping
-    csv_to_feat = {
-        "calories_kcal":    "calories",
-        "protein_g":        "protein_g",
-        "carbs_g":          "carbs_g",
-        "sugar_g":          "sugar_g",
-        "fiber_g":          "fiber_g",
-        "total_fat_g":      "total_fat_g",
-        "sat_fat_g":        "sat_fat_g",
-        "cholesterol_mg":   "cholesterol_mg",
-        "sodium_mg":        "sodium_mg",
-        "potassium_mg":     "potassium_mg",
-        "calcium_mg":       "calcium_mg",
-        "magnesium_mg":     "magnesium_mg",
-        "iron_mg":          "iron_mg",
-        "zinc_mg":          "zinc_mg",
-        "vit_c_mg":         "vit_c_mg",
-        "vit_b6_mg":        "vit_b6_mg",
-        "vit_b12_mcg":      "vit_b12_mcg",
-        "vit_d_mcg":        "vit_d_mcg",
-        "caffeine_mg":      "caffeine_mg",
-        "alcohol_g":        "alcohol_g",
-    }
-
-    matched = []
-    for dish in dish_names:
-        row = df[df["dish_name"].str.lower() == dish.lower()]
-        if row.empty:
-            not_found.append(dish)
+    totals = {f: None for f in C.NUTRIENTS}
+    matched, not_found = [], []
+    for item in req.dishes:
+        row = find_dish(item.name)
+        if row is None:
+            not_found.append(item.name)
             continue
-        r = row.iloc[0]
-        matched.append(dish)
-        for csv_col, feat in csv_to_feat.items():
-            if csv_col in r and pd.notna(r[csv_col]):
-                totals[feat] += float(r[csv_col])
-
-    return {
-        "matched_dishes":  matched,
-        "not_found":       not_found,
-        "daily_nutrients": totals,
-        "note": "Values are summed across all matched dishes for one meal day.",
-    }
+        matched.append(row["dish_name"])
+        for col, feat in CUISINE_TO_NUTRIENT.items():
+            if col in row.index and pd.notna(row[col]):
+                totals[feat] = (totals[feat] or 0.0) + float(row[col]) * item.servings
+    return {"matched": matched, "not_found": not_found,
+            "daily_nutrients": {k: (None if v is None else round(v, 2)) for k, v in totals.items()},
+            "not_in_cuisine_table": [f for f in C.NUTRIENTS if f not in CUISINE_TO_NUTRIENT.values()],
+            "note": "Log every meal and drink of the day; blank nutrients are filled with training medians."}
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  ENTRY POINT
-# ══════════════════════════════════════════════════════════════════════════════
+@app.post("/recommend/alternatives", tags=["Cuisine"])
+def recommend_alternatives(req: AlternativesRequest):
+    df = need_cuisine()
+    src = find_dish(req.dish_name)
+    if src is None:
+        raise HTTPException(404, f"'{req.dish_name}' not found.")
+    cand = df[(df["category"] == src["category"]) & (df["_en"] != str(src["dish_name"]).lower())].copy()
+    if len(cand) < req.n_results:
+        cand = df[df["_en"] != str(src["dish_name"]).lower()].copy()
+
+    def norm(col):
+        if col not in cand.columns:
+            return pd.Series(0.5, index=cand.index)
+        s = cand[col].astype(float)
+        lo, hi = s.min(), s.max()
+        return pd.Series(0.5, index=cand.index) if hi == lo else ((s - lo) / (hi - lo)).fillna(0.5)
+
+    c = req.condition.lower()
+    if c == "diabetes":
+        cand["score"] = ((1 - norm("sugar_g")) * .35 + (1 - norm("glycemic_index")) * .35
+                         + norm("fiber_g") * .20 + (1 - norm("fried_ratio")) * .10)
+    elif c == "hypertension":
+        cand["score"] = ((1 - norm("sodium_mg")) * .45 + norm("potassium_mg") * .30
+                         + (1 - norm("sat_fat_g")) * .15 + norm("veg_ratio") * .10)
+    else:
+        cand["score"] = ((1 - norm("sugar_g")) * .18 + (1 - norm("glycemic_index")) * .18
+                         + (1 - norm("sodium_mg")) * .22 + norm("potassium_mg") * .14
+                         + norm("fiber_g") * .12 + norm("veg_ratio") * .08 + (1 - norm("fried_ratio")) * .08)
+    top = cand.nlargest(req.n_results, "score")
+    cols = [k for k in ("dish_name", "dish_name_burmese", "category", "calories_kcal", "sugar_g",
+                        "sodium_mg", "fiber_g", "glycemic_index", "score") if k in top.columns]
+    return {"original_dish": str(src["dish_name"]), "optimised_for": req.condition,
+            "alternatives": clean_records(top[cols].round(3))}
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(
-        "api_main:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=False,
-        workers=1,
-    )
+    uvicorn.run("api_main:app", host="0.0.0.0", port=8000, reload=False)

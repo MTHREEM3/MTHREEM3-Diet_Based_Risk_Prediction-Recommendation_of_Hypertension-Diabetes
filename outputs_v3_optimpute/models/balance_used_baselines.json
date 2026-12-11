@@ -1,0 +1,12 @@
+{
+  "lr_static_diet:y_dm": "none",
+  "lr_static_diet:y_htn": "none",
+  "mlp_static_diet:y_dm": "none",
+  "mlp_static_diet:y_htn": "none",
+  "xgb_static:y_dm": "none",
+  "xgb_static:y_htn": "none",
+  "xgb_static_diet:y_dm": "none",
+  "xgb_static_diet:y_htn": "none",
+  "xgb_extended:y_dm": "none",
+  "xgb_extended:y_htn": "none"
+}

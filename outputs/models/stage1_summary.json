@@ -1,0 +1,182 @@
+{
+  "dataset": "C:\\Users\\Vivobook\\diet_risk_predictor\\data\\processed\\nhanes_merged_dataset.csv",
+  "seed": 42,
+  "test_size": 0.2,
+  "val_size": 0.2,
+  "features": [
+    "age",
+    "gender",
+    "race_ethnicity",
+    "education",
+    "poverty_ratio",
+    "bmi",
+    "waist_cm",
+    "weight_kg",
+    "height_cm",
+    "calories_avg",
+    "protein_g_avg",
+    "carbs_g_avg",
+    "sugar_g_avg",
+    "fiber_g_avg",
+    "total_fat_g_avg",
+    "sat_fat_g_avg",
+    "cholesterol_mg_avg",
+    "iron_mg_avg",
+    "zinc_mg_avg",
+    "caffeine_mg_avg",
+    "alcohol_g_avg",
+    "carb_pct_cal",
+    "fat_pct_cal",
+    "protein_pct_cal"
+  ],
+  "tasks": {
+    "diabetes": {
+      "target": "diabetes_label",
+      "n_train": 13784,
+      "n_val": 3447,
+      "n_test": 4308,
+      "pos_rate_test": 0.1664,
+      "xgb_params": {
+        "n_estimators": 500,
+        "max_depth": 5,
+        "learning_rate": 0.04,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "min_child_weight": 1,
+        "reg_lambda": 2.0,
+        "gamma": 0.1
+      },
+      "xgb_best_iteration": 498,
+      "threshold": 0.39,
+      "val_auc": 0.8659,
+      "test": {
+        "AUC": 0.8626,
+        "Recall": 0.8368,
+        "Precision": 0.3722,
+        "F1": 0.5152,
+        "Fbeta": 0.6696,
+        "Brier": 0.1321,
+        "TP": 600,
+        "FP": 1012,
+        "TN": 2579,
+        "FN": 117
+      },
+      "top_shap": [
+        {
+          "feature": "age",
+          "mean_abs_shap": 1.2887749671936035
+        },
+        {
+          "feature": "waist_cm",
+          "mean_abs_shap": 0.5872014760971069
+        },
+        {
+          "feature": "sugar_g_avg",
+          "mean_abs_shap": 0.25950658321380615
+        },
+        {
+          "feature": "race_ethnicity",
+          "mean_abs_shap": 0.22162023186683655
+        },
+        {
+          "feature": "alcohol_g_avg",
+          "mean_abs_shap": 0.1686030924320221
+        },
+        {
+          "feature": "bmi",
+          "mean_abs_shap": 0.14584188163280487
+        },
+        {
+          "feature": "iron_mg_avg",
+          "mean_abs_shap": 0.09417637437582016
+        },
+        {
+          "feature": "height_cm",
+          "mean_abs_shap": 0.09108417481184006
+        },
+        {
+          "feature": "education",
+          "mean_abs_shap": 0.0903158038854599
+        },
+        {
+          "feature": "sat_fat_g_avg",
+          "mean_abs_shap": 0.08703318238258362
+        }
+      ]
+    },
+    "hypertension": {
+      "target": "hypertension_label",
+      "n_train": 13777,
+      "n_val": 3445,
+      "n_test": 4306,
+      "pos_rate_test": 0.3992,
+      "xgb_params": {
+        "n_estimators": 500,
+        "max_depth": 5,
+        "learning_rate": 0.04,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
+        "min_child_weight": 1,
+        "reg_lambda": 2.0,
+        "gamma": 0.1
+      },
+      "xgb_best_iteration": 499,
+      "threshold": 0.28,
+      "val_auc": 0.8423,
+      "test": {
+        "AUC": 0.8287,
+        "Recall": 0.9122,
+        "Precision": 0.5698,
+        "F1": 0.7014,
+        "Fbeta": 0.7698,
+        "Brier": 0.1681,
+        "TP": 1568,
+        "FP": 1184,
+        "TN": 1403,
+        "FN": 151
+      },
+      "top_shap": [
+        {
+          "feature": "age",
+          "mean_abs_shap": 1.1694689989089966
+        },
+        {
+          "feature": "waist_cm",
+          "mean_abs_shap": 0.26252198219299316
+        },
+        {
+          "feature": "race_ethnicity",
+          "mean_abs_shap": 0.21335747838020325
+        },
+        {
+          "feature": "bmi",
+          "mean_abs_shap": 0.12071594595909119
+        },
+        {
+          "feature": "poverty_ratio",
+          "mean_abs_shap": 0.11993850767612457
+        },
+        {
+          "feature": "sat_fat_g_avg",
+          "mean_abs_shap": 0.11549670994281769
+        },
+        {
+          "feature": "weight_kg",
+          "mean_abs_shap": 0.1073688343167305
+        },
+        {
+          "feature": "height_cm",
+          "mean_abs_shap": 0.09062591940164566
+        },
+        {
+          "feature": "zinc_mg_avg",
+          "mean_abs_shap": 0.07160691916942596
+        },
+        {
+          "feature": "fiber_g_avg",
+          "mean_abs_shap": 0.06270425766706467
+        }
+      ]
+    }
+  }
+}

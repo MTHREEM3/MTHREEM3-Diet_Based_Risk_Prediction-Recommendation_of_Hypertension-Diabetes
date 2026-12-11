@@ -1,0 +1,101 @@
+{
+  "model_name": "NutrientTransformer-Balanced",
+  "version": "2.0B",
+  "dataset": "C:\\Users\\Vivobook\\diet_risk_predictor\\data\\processed\\nhanes_merged_dataset_balanced.csv",
+  "dataset_rows": 34279,
+  "created": "2026-11-28T05:46:53.966834",
+  "dm_ratio": 1.1,
+  "htn_ratio": 1.0,
+  "architecture": {
+    "d_model": 256,
+    "nhead": 8,
+    "num_layers": 4,
+    "d_ff": 512,
+    "dropout": 0.3,
+    "total_params": 2169282
+  },
+  "training": {
+    "epochs_run": 16,
+    "focal_gamma": 1.5,
+    "label_smoothing": 0.08,
+    "lr": 0.0002,
+    "batch_size": 256,
+    "note": "Balanced dataset — no WeightedRandomSampler needed"
+  },
+  "thresholds": {
+    "diabetes": 0.19749163879598663,
+    "hypertension": 0.3389632107023411
+  },
+  "test_results": {
+    "Diabetes": {
+      "threshold": 0.1975,
+      "AUC": 0.9158,
+      "Recall": 0.9723,
+      "Precision": 0.7304,
+      "F1": 0.8342,
+      "Fbeta": 0.9119,
+      "Brier": 0.1401,
+      "TP": 4112.0,
+      "FP": 1518.0,
+      "TN": 1109.0,
+      "FN": 117.0
+    },
+    "Hypertension": {
+      "threshold": 0.339,
+      "AUC": 0.7532,
+      "Recall": 0.9556,
+      "Precision": 0.6046,
+      "F1": 0.7406,
+      "Fbeta": 0.8108,
+      "Brier": 0.2042,
+      "TP": 3275.0,
+      "FP": 2142.0,
+      "TN": 1287.0,
+      "FN": 152.0
+    }
+  },
+  "nutrient_features": [
+    "calories",
+    "protein_g",
+    "carbs_g",
+    "sugar_g",
+    "fiber_g",
+    "total_fat_g",
+    "sat_fat_g",
+    "cholesterol_mg",
+    "sodium_mg",
+    "potassium_mg",
+    "calcium_mg",
+    "magnesium_mg",
+    "iron_mg",
+    "zinc_mg",
+    "vit_c_mg",
+    "vit_b6_mg",
+    "vit_b12_mcg",
+    "vit_d_mcg",
+    "caffeine_mg",
+    "alcohol_g"
+  ],
+  "static_features": [
+    "age",
+    "gender",
+    "race_ethnicity",
+    "bmi",
+    "waist_cm",
+    "poverty_ratio"
+  ],
+  "top_dm_nutrients": [
+    "calories",
+    "carbs_g",
+    "total_fat_g",
+    "alcohol_g",
+    "protein_g"
+  ],
+  "top_htn_nutrients": [
+    "calories",
+    "carbs_g",
+    "total_fat_g",
+    "alcohol_g",
+    "protein_g"
+  ]
+}

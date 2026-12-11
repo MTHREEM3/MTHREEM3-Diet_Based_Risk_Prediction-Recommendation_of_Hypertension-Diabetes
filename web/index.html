@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#150d10" />
+  <title>Diet Risk — Diabetes &amp; Hypertension Screening</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 21s-7-4.35-7-10a4 4 0 0 1 7-2.65A4 4 0 0 1 19 11c0 5.65-7 10-7 10Z"/>
+          <path d="M12 8v13"/>
+        </svg>
+      </span>
+      <div>
+        <strong>Diet Risk</strong>
+        <span class="brand-sub" data-i18n="brand.sub">NHANES · Burmese cuisine aware</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <div class="lang-switch" role="group" aria-label="Language">
+        <button class="lang-btn" type="button" data-lang="en">EN</button>
+        <button class="lang-btn" type="button" data-lang="my">မြန်မာ</button>
+      </div>
+      <span id="statusPill" class="pill pill-muted"><span class="dot"></span> <span data-i18n="status.connecting">Connecting…</span></span>
+      <div id="accountArea" class="account-area">
+        <button id="signInBtn" class="ghost-link" type="button" data-i18n="nav.signin">Sign in</button>
+        <div id="userBox" class="user-box hidden">
+          <span id="userName" class="user-name"></span>
+          <button id="historyBtn" class="ghost-link" type="button" data-i18n="nav.history">History</button>
+          <button id="signOutBtn" class="ghost-link" type="button" data-i18n="nav.signout">Sign out</button>
+        </div>
+      </div>
+      <a class="ghost-link" href="/docs" target="_blank" rel="noreferrer" data-i18n="nav.docs">API docs</a>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div>
+      <p class="eyebrow" data-i18n="hero.eyebrow">Screening prototype</p>
+      <h1 data-i18n-html="hero.title">Understand how a week of eating<br />shapes diabetes &amp; hypertension risk.</h1>
+      <p class="hero-copy" data-i18n="hero.copy">
+        Log a week of Burmese meals or type a typical day's nutrients. The model compares your
+        pattern with an average diet and explains the strongest drivers.
+      </p>
+    </div>
+    <div class="hero-note">
+      <strong data-i18n="hero.noteStrong">Not a diagnosis.</strong>
+      <span data-i18n="hero.noteText"> A positive screen means a blood-sugar (HbA1c) or blood-pressure check is worthwhile. Always confirm with a clinician.</span>
+    </div>
+  </section>
+
+  <main class="layout">
+    <!-- ══════════════════ INPUT PANEL ══════════════════ -->
+    <section class="panel input-panel">
+      <div class="panel-head">
+        <h2 data-i18n="input.title">Your information</h2>
+        <div class="segmented" role="tablist" aria-label="Input mode">
+          <button id="tabMeal" class="seg-btn active" role="tab" aria-selected="true" data-i18n="tab.meal">Meal log</button>
+          <button id="tabNutrients" class="seg-btn" role="tab" aria-selected="false" data-i18n="tab.nutrients">Nutrients</button>
+        </div>
+      </div>
+
+      <!-- Demographics -->
+      <div class="field-card">
+        <div class="field-card-head">
+          <h3 data-i18n="demo.title">Demographics</h3>
+          <span class="muted small" data-i18n="demo.hint">Required unless marked optional</span>
+        </div>
+        <div class="grid-3">
+          <label class="field"><span data-i18n="field.age">Age (years)</span><input id="d_age" type="number" min="18" max="110" value="45" /></label>
+          <label class="field"><span data-i18n="field.sex">Sex</span>
+            <select id="d_gender">
+              <option value="2" selected data-i18n="field.female">Female</option>
+              <option value="1" data-i18n="field.male">Male</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="field.bmi">BMI (kg/m²)</span><input id="d_bmi" type="number" min="10" max="80" step="0.1" value="24" /></label>
+          <label class="field"><span data-i18n="field.waist">Waist (cm)</span><input id="d_waist" type="number" min="40" max="200" step="0.1" value="85" /></label>
+          <label class="field"><span data-i18n="field.race">Race / ethnicity</span>
+            <select id="d_race">
+              <option value="1" data-i18n="race.1">Mexican American</option>
+              <option value="2" data-i18n="race.2">Other Hispanic</option>
+              <option value="3" data-i18n="race.3">Non-Hispanic White</option>
+              <option value="4" data-i18n="race.4">Non-Hispanic Black</option>
+              <option value="6" selected data-i18n="race.6">Asian (Myanmar proxy)</option>
+              <option value="7" data-i18n="race.7">Other / multiracial</option>
+            </select>
+          </label>
+          <label class="field"><span data-i18n="field.height">Height (cm · optional)</span><input id="d_height" type="number" min="100" max="250" step="0.1" value="165" /></label>
+          <label class="field"><span data-i18n="field.weight">Weight (kg · optional)</span><input id="d_weight" type="number" min="20" max="300" step="0.1" placeholder="auto from BMI" /></label>
+        </div>
+      </div>
+
+      <!-- Meal log mode -->
+      <div id="mealMode" class="mode-block">
+        <div class="field-card">
+          <div class="field-card-head">
+            <h3 data-i18n="meal.title">Weekly meals</h3>
+            <span class="muted small" data-i18n="meal.hint">Add dishes to each day. Blank nutrients are filled with training medians.</span>
+          </div>
+          <div id="dayTabs" class="day-tabs" role="tablist" aria-label="Day of week"></div>
+          <div class="day-editor">
+            <div class="day-editor-head">
+              <div>
+                <h4 id="dayTitle">Day 1</h4>
+                <p id="daySummary" class="muted small" data-i18n="day.noDishes">No dishes yet</p>
+              </div>
+              <button id="addDishBtn" class="btn btn-soft" type="button">
+                <span aria-hidden="true">＋</span> <span data-i18n="meal.addDish">Add dish</span>
+              </button>
+            </div>
+            <div id="dayItems" class="chips empty-chips">
+              <p class="muted small" data-i18n="meal.empty">Search the Burmese cuisine table to build this day.</p>
+            </div>
+          </div>
+          <div class="week-overview">
+            <span class="muted small" data-i18n="meal.week">Week overview</span>
+            <div id="weekOverview" class="week-strip"></div>
+          </div>
+          <div class="quick-row">
+            <span class="muted small" data-i18n="meal.quick">Quick start:</span>
+            <button class="chip-btn" data-sample="balanced" data-i18n="sample.balanced">Balanced day</button>
+            <button class="chip-btn" data-sample="salty" data-i18n="sample.salty">High-salt day</button>
+            <button class="chip-btn" data-sample="sugary" data-i18n="sample.sugary">High-sugar day</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Nutrient mode -->
+      <div id="nutrientMode" class="mode-block hidden">
+        <div class="field-card">
+          <div class="field-card-head">
+            <h3 data-i18n="nutrient.title">Typical daily nutrients</h3>
+            <div class="head-actions">
+              <button id="loadSampleBtn" class="link-btn" type="button" data-i18n="nutrient.load">Load sample</button>
+              <button id="clearNutrientsBtn" class="link-btn" type="button" data-i18n="nutrient.clear">Clear</button>
+            </div>
+          </div>
+          <div id="nutrientGrid" class="nutrient-grid"></div>
+          <p class="muted small mt-8" data-i18n="nutrient.hint">Leave fields blank if unknown — they are imputed, never treated as zero.</p>
+        </div>
+      </div>
+
+      <div class="run-row">
+        <label class="field field-compact">
+          <span data-i18n="model.label">Model</span>
+          <select id="modelSelect"><option value="auto">Auto (best per disease)</option></select>
+        </label>
+        <button id="predictBtn" class="btn btn-primary" type="button">
+          <span class="btn-label" data-i18n="run.label">Run screening</span>
+          <span class="spinner hidden" aria-hidden="true"></span>
+        </button>
+      </div>
+      <p id="formError" class="form-error hidden" role="alert"></p>
+    </section>
+
+    <!-- ══════════════════ RESULTS PANEL ══════════════════ -->
+    <aside class="panel result-panel">
+      <div class="panel-head">
+        <h2 data-i18n="result.title">Result</h2>
+        <button id="downloadBtn" class="link-btn hidden" type="button" data-i18n="result.download">Download JSON</button>
+      </div>
+
+      <div id="emptyState" class="empty-state">
+        <div class="rings" aria-hidden="true"><span></span><span></span><span></span></div>
+        <h3 data-i18n="empty.title">No screening yet</h3>
+        <p data-i18n="empty.desc">Add meals or nutrients on the left, then run the screening. Results include probability, the decision threshold, and the nutrients that moved the estimate most.</p>
+      </div>
+
+      <div id="resultWrap" class="result-wrap hidden">
+        <div id="resultCards" class="result-cards"></div>
+
+        <div class="result-block diet-block">
+          <h3 data-i18n="diet.title">Diet check</h3>
+          <p class="muted small" data-i18n="diet.desc">The score above comes mostly from age, sex, BMI and waist. What you eat is judged here against common guideline limits.</p>
+          <p id="dietSummary" class="diet-summary"></p>
+          <div id="dietCheck" class="diet-check"></div>
+        </div>
+
+        <div class="result-block">
+          <h3 data-i18n="advice.title">What to do next</h3>
+          <ul id="adviceList" class="advice-list"></ul>
+        </div>
+
+        <div class="result-block rec-block">
+          <h3 data-i18n="rec.title">Recommended foods for you</h3>
+          <p class="muted small" data-i18n="rec.desc">Chosen from the Burmese cuisine table to target the nutrients that are off for you — not a fixed list.</p>
+          <div id="recList" class="rec-list"></div>
+          <div id="swapWrap" class="swap-wrap hidden">
+            <h4 data-i18n="rec.swapsTitle">Smarter swaps</h4>
+            <p class="muted small" data-i18n="rec.swapsDesc">Better substitutes for dishes in your log.</p>
+            <div id="swapList" class="swap-list"></div>
+          </div>
+        </div>
+
+        <div class="result-block">
+          <h3 data-i18n="notes.title">Notes</h3>
+          <ul id="notesList" class="notes-list"></ul>
+        </div>
+
+        <div class="result-meta">
+          <span id="metaTime" class="muted small"></span>
+          <span id="metaEngine" class="muted small"></span>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span data-i18n="footer.only">Diet Risk Predictor · screening aid only</span>
+    <span id="footStatus" class="muted"></span>
+  </footer>
+
+  <!-- Dish search modal -->
+  <div id="dishModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="dishModalTitle">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="dishModalTitle" data-i18n="modal.addDish">Add a dish</h3>
+          <p id="modalDayLabel" class="muted small"></p>
+        </div>
+        <button class="icon-btn" data-close aria-label="Close">✕</button>
+      </div>
+      <label class="field">
+        <span data-i18n="modal.search">Search by English or Burmese name</span>
+        <input id="dishSearch" type="search" data-i18n-placeholder="modal.placeholder" placeholder="e.g. Mohinga, Laphet Thoke, မုန့်ဟင်းခါး" autocomplete="off" />
+      </label>
+      <div id="dishResults" class="dish-results">
+        <p class="muted small" data-i18n="modal.start">Start typing to search the cuisine table.</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Account modal -->
+  <div id="authModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="authTitle">
+    <div class="modal-backdrop" data-close-auth></div>
+    <div class="modal-card auth-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="authTitle" data-i18n="auth.title">Welcome</h3>
+          <p class="muted small" data-i18n="auth.subtitle">Sign in to save your screening history.</p>
+        </div>
+        <button class="icon-btn" data-close-auth aria-label="Close">✕</button>
+      </div>
+      <div class="segmented auth-tabs">
+        <button id="authTabLogin" class="seg-btn active" type="button" data-i18n="auth.signIn">Sign in</button>
+        <button id="authTabRegister" class="seg-btn" type="button" data-i18n="auth.create">Create account</button>
+      </div>
+      <form id="authForm" class="auth-form">
+        <label class="field"><span data-i18n="auth.email">Email</span>
+          <input id="authEmail" type="email" autocomplete="email" required />
+        </label>
+        <label class="field hidden" id="authNameField"><span data-i18n="auth.fullName">Full name (optional)</span>
+          <input id="authName" type="text" autocomplete="name" maxlength="120" />
+        </label>
+        <label class="field"><span data-i18n="auth.password">Password</span>
+          <input id="authPassword" type="password" autocomplete="current-password" minlength="8" required />
+        </label>
+        <p id="authError" class="form-error hidden" role="alert"></p>
+        <button id="authSubmit" class="btn btn-primary" type="submit">
+          <span class="btn-label" data-i18n="auth.signIn">Sign in</span>
+          <span class="spinner hidden" aria-hidden="true"></span>
+        </button>
+      </form>
+      <p class="muted small" data-i18n="auth.note">Your screening history is stored on this server and only visible to your account.</p>
+    </div>
+  </div>
+
+  <!-- History modal -->
+  <div id="historyModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+    <div class="modal-backdrop" data-close-history></div>
+    <div class="modal-card history-card">
+      <div class="modal-head">
+        <div>
+          <h3 id="historyTitle" data-i18n="history.title">Your history</h3>
+          <p id="historySub" class="muted small"></p>
+        </div>
+        <button class="icon-btn" data-close-history aria-label="Close">✕</button>
+      </div>
+      <div id="historyList" class="history-list"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

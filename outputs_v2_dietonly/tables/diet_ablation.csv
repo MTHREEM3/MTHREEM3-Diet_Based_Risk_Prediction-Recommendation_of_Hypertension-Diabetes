@@ -1,0 +1,13 @@
+comparison,model_a,model_b,task,AUC_a,AUC_b,diff,diff_lo,diff_hi,significant
+diet adds to static (XGBoost),xgb_static_diet,xgb_static,diabetes,0.8056,0.8037,0.002,-0.0086,0.0121,no
+diet adds to static (XGBoost),xgb_static_diet,xgb_static,hypertension,0.8209,0.8228,-0.0019,-0.0048,0.0013,no
+diet adds to static (LR vs XGB static),lr_static_diet,xgb_static,diabetes,0.7939,0.8037,-0.0098,-0.0224,0.0042,no
+diet adds to static (LR vs XGB static),lr_static_diet,xgb_static,hypertension,0.8195,0.8228,-0.0033,-0.0091,0.0024,no
+transformer vs XGBoost (same inputs),transformer_v2,xgb_static_diet,diabetes,0.8022,0.8056,-0.0035,-0.0128,0.0063,no
+transformer vs XGBoost (same inputs),transformer_v2,xgb_static_diet,hypertension,0.8201,0.8209,-0.0008,-0.0062,0.0048,no
+transformer vs logistic regression,transformer_v2,lr_static_diet,diabetes,0.8022,0.7939,0.0083,-0.0009,0.0175,no
+transformer vs logistic regression,transformer_v2,lr_static_diet,hypertension,0.8201,0.8195,0.0006,-0.0052,0.0065,no
+transformer vs plain MLP,transformer_v2,mlp_static_diet,diabetes,0.8022,0.8018,0.0004,-0.0099,0.0112,no
+transformer vs plain MLP,transformer_v2,mlp_static_diet,hypertension,0.8201,0.8186,0.0015,-0.0042,0.0083,no
+extra static columns (XGBoost),xgb_extended,xgb_static_diet,diabetes,0.8058,0.8056,0.0001,-0.0035,0.0032,no
+extra static columns (XGBoost),xgb_extended,xgb_static_diet,hypertension,0.8219,0.8209,0.001,-0.0018,0.0037,no

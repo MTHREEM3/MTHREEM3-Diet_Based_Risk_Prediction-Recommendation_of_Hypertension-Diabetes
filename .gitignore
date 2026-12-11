@@ -12,6 +12,7 @@ env/
 # Secrets and environment variables
 .env
 .env.*
+!.env.example
 
 
 # IDE and operating system

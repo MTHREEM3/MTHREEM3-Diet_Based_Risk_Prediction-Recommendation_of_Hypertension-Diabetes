@@ -31,6 +31,7 @@ Usage:
 """
 
 import os
+from pathlib import Path
 from typing import List, Optional, Dict, Any
 import numpy as np
 import pandas as pd
@@ -68,7 +69,12 @@ CSV_TO_FEATURE = {
     "alcohol_g":      "alcohol_g",
 }
 
-EMPTY_NUTRIENTS = {f: 0.0 for f in NUTRIENT_FEATURES}
+# Missing nutrients must stay missing (NaN), never zero: the model fills NaN with
+# the training median, while a hard zero would look like a starvation diet.
+EMPTY_NUTRIENTS = {f: float("nan") for f in NUTRIENT_FEATURES}
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_TABLE = PROJECT_ROOT / "merged_myanmar_food_dataset.xlsx"
 
 
 class CuisineMapper:
@@ -77,15 +83,19 @@ class CuisineMapper:
     Supports fuzzy matching, Burmese script lookup, and category filtering.
     """
 
-    def __init__(self, csv_path: str = "myanmar_cuisine_nutrition_full.csv"):
-        if not os.path.exists(csv_path):
+    def __init__(self, csv_path: Optional[str] = None):
+        path = Path(csv_path) if csv_path else DEFAULT_TABLE
+        if not path.exists():
             raise FileNotFoundError(
-                f"Cuisine CSV not found at '{csv_path}'. "
-                "Place myanmar_cuisine_nutrition_full.csv in the project root."
+                f"Cuisine table not found at '{path}'. "
+                "Place merged_myanmar_food_dataset.xlsx in the project root."
             )
-        self.df = pd.read_csv(csv_path)
+        if path.suffix.lower() in (".xlsx", ".xls"):
+            self.df = pd.read_excel(path)
+        else:
+            self.df = pd.read_csv(path)
         self._build_index()
-        print(f"[CuisineMapper] Loaded {len(self.df):,} dishes from '{csv_path}'")
+        print(f"[CuisineMapper] Loaded {len(self.df):,} dishes from '{path}'")
 
     def _build_index(self):
         """Build fast lookup dictionaries."""
@@ -153,13 +163,13 @@ class CuisineMapper:
         """
         row = self.find_dish(dish_name)
         if row is None:
-            print(f"  [CuisineMapper] WARNING: '{dish_name}' not found — zeros used.")
+            print(f"  [CuisineMapper] WARNING: '{dish_name}' not found — values left blank.")
             return EMPTY_NUTRIENTS.copy()
 
         result = {}
         for csv_col, feat in CSV_TO_FEATURE.items():
-            val = row.get(csv_col, 0.0)
-            result[feat] = float(val) * servings if pd.notna(val) else 0.0
+            val = row.get(csv_col, np.nan)
+            result[feat] = float(val) * servings if pd.notna(val) else float("nan")
 
         return result
 
@@ -219,18 +229,19 @@ class CuisineMapper:
                 ["Biryani", "Raita"],                               # Day 7
             ])
         """
-        if len(weekly_meals) < 7:
-            # Pad by repeating last day
-            while len(weekly_meals) < 7:
-                weekly_meals.append(weekly_meals[-1])
-        weekly_meals = weekly_meals[:7]
+        meals = [list(m) for m in weekly_meals]   # do not mutate the caller's list
+        if not meals:
+            meals = [[]]
+        while len(meals) < 7:
+            meals.append(list(meals[-1]))          # pad by repeating the last day
+        meals = meals[:7]
 
         if weekly_servings is None:
             weekly_servings = [None] * 7
 
         return [
-            self.meals_to_daily_nutrients(meals, srvs)
-            for meals, srvs in zip(weekly_meals, weekly_servings)
+            self.meals_to_daily_nutrients(day_meals, srvs)
+            for day_meals, srvs in zip(meals, weekly_servings)
         ]
 
     # ── Search & recommendations ──────────────────────────────────────────────

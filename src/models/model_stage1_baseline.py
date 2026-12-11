@@ -1,329 +1,333 @@
+"""
+Stage 1 — Baseline ML pipeline (honest, reproducible)
+=====================================================
+Trains Logistic Regression and XGBoost for diabetes and hypertension on the
+*real* NHANES participants only, using a shared 64/16/20 train/val/test split.
+
+Why this version is different from the original
+-----------------------------------------------
+* Trains on ``data/processed/nhanes_merged_dataset.csv`` (real participants).
+  The previously shipped XGBoost artefacts had been fitted on every real row,
+  so their "test" AUC (0.96 / 0.93) was resubstitution, not generalisation.
+* Uses a real held-out validation split for model selection and F-beta
+  threshold tuning; the test split is touched once, at the end.
+* Saves a JSON split manifest so Stage 3 rebuilds exactly the same folds.
+* Saves the tuned thresholds (``threshold_<task>.pkl``) for the API.
+* Paths are derived from the project root, so the script runs from any CWD.
+
+Run:
+    python src/models/model_stage1_baseline.py
+"""
+
 import warnings
 warnings.filterwarnings("ignore")
 
-import pandas as pd
+import json
+import os
+import sys
+from pathlib import Path
+
+import joblib
 import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 import shap
-import joblib
-import os
 
-from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
 from sklearn.impute import SimpleImputer
-from sklearn.pipeline import Pipeline
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
-    roc_auc_score, f1_score, recall_score, precision_score,
-    brier_score_loss, classification_report, roc_curve, confusion_matrix
+    brier_score_loss, confusion_matrix, fbeta_score, f1_score,
+    precision_score, recall_score, roc_auc_score, roc_curve,
 )
-from sklearn.calibration import CalibratedClassifierCV
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 
-os.makedirs("outputs", exist_ok=True)
-os.makedirs("outputs/plots", exist_ok=True)
-os.makedirs("outputs/models", exist_ok=True)
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
-# ─────────────────────────────────────────────
-#  1. LOAD DATA
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+#  PATHS & CONFIG
+# ══════════════════════════════════════════════════════════════════════════════
+ROOT = Path(__file__).resolve().parents[2]
+DATA_CSV = ROOT / "data" / "processed" / "nhanes_merged_dataset.csv"
+OUT_DIR = ROOT / "outputs"
+PLOT_DIR = OUT_DIR / "plots"
+MODEL_DIR = OUT_DIR / "models"
+for _d in (PLOT_DIR, MODEL_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
 
-print("=" * 60)
-print("Stage 1: Baseline ML Pipeline")
-print("=" * 60)
+SEED = 42
+TEST_SIZE = 0.20       # 20% final hold-out
+VAL_SIZE = 0.20        # 20% of the remaining 80% → 16% overall
+N_JOBS = -1
 
-df = pd.read_csv(r"C:\Users\Vivobook\diet_risk_predictor\data\processed\nhanes_merged_dataset_balanced.csv")
-print(f"\nLoaded: {df.shape[0]:,} rows × {df.shape[1]} cols")
+TASKS = {"Diabetes": "diabetes_label", "Hypertension": "hypertension_label"}
+BETA = {"Diabetes": 2.0, "Hypertension": 1.5}
 
-# ─────────────────────────────────────────────
-#  2. FEATURE SELECTION
-# ─────────────────────────────────────────────
-
-# Canonical feature space (as per system design doc)
+# Real, non-leaky predictors.  hba1c_pct, systolic_avg and diastolic_avg define
+# the labels and must never be model inputs.
 FEATURE_COLS = [
-    # Demographics
     "age", "gender", "race_ethnicity", "education", "poverty_ratio",
-    # Body measures
     "bmi", "waist_cm", "weight_kg", "height_cm",
-    # Dietary averages (core inputs)
     "calories_avg", "protein_g_avg", "carbs_g_avg", "sugar_g_avg",
     "fiber_g_avg", "total_fat_g_avg", "sat_fat_g_avg", "cholesterol_mg_avg",
     "sodium_mg_avg", "potassium_mg_avg", "calcium_mg_avg", "magnesium_mg_avg",
     "iron_mg_avg", "zinc_mg_avg", "vit_c_mg_avg", "vit_b6_mg_avg",
     "vit_b12_mcg_avg", "vit_d_mcg_avg", "caffeine_mg_avg", "alcohol_g_avg",
-    # Derived ratios
     "carb_pct_cal", "fat_pct_cal", "protein_pct_cal", "na_k_ratio",
 ]
 
-TARGETS = ["diabetes_label", "hypertension_label"]
+# A deliberately small, sensible grid.  Selection is by validation AUC.
+XGB_GRID = [
+    dict(n_estimators=400, max_depth=4, learning_rate=0.05, subsample=0.85,
+         colsample_bytree=0.85, min_child_weight=1, reg_lambda=1.0, gamma=0.0),
+    dict(n_estimators=600, max_depth=3, learning_rate=0.04, subsample=0.85,
+         colsample_bytree=0.80, min_child_weight=2, reg_lambda=1.0, gamma=0.0),
+    dict(n_estimators=500, max_depth=5, learning_rate=0.04, subsample=0.80,
+         colsample_bytree=0.80, min_child_weight=1, reg_lambda=2.0, gamma=0.1),
+    dict(n_estimators=800, max_depth=3, learning_rate=0.03, subsample=0.90,
+         colsample_bytree=0.70, min_child_weight=2, reg_lambda=2.0, gamma=0.0),
+    dict(n_estimators=350, max_depth=6, learning_rate=0.03, subsample=0.80,
+         colsample_bytree=0.70, min_child_weight=3, reg_lambda=3.0, gamma=0.2),
+]
 
-# Keep only available columns
-FEATURE_COLS = [c for c in FEATURE_COLS if c in df.columns]
-print(f"Features used: {len(FEATURE_COLS)}")
-
-# Drop rows where both labels are missing
-df = df.dropna(subset=TARGETS, how="all").copy()
-
-# ─────────────────────────────────────────────
-#  3. SOFT LABEL ENGINEERING (as per design doc)
-# ─────────────────────────────────────────────
-
-# Pre-diabetic → soft label 0.6 (if HbA1c in prediabetic range 5.7-6.4)
-if "hba1c_pct" in df.columns:
-    prediabetic_mask = (df["hba1c_pct"] >= 5.7) & (df["hba1c_pct"] < 6.5)
-    df.loc[prediabetic_mask & (df["diabetes_label"] == 0), "diabetes_label_soft"] = 0.6
-    df.loc[~prediabetic_mask, "diabetes_label_soft"] = df.loc[~prediabetic_mask, "diabetes_label"]
-else:
-    df["diabetes_label_soft"] = df["diabetes_label"]
-
-# For binary training use hard labels; soft labels saved for DL stage
-df["diabetes_label_hard"]     = (df["diabetes_label"] >= 0.5).astype(float)
-df["hypertension_label_hard"] = (df["hypertension_label"] >= 0.5).astype(float)
-
-print(f"\nLabel distribution:")
-for t in ["diabetes_label_hard", "hypertension_label_hard"]:
-    v = df[t].value_counts(dropna=True)
-    print(f"  {t}: 1={int(v.get(1,0)):,}  0={int(v.get(0,0)):,}")
+print("=" * 66)
+print("  Stage 1 — Baseline models (real NHANES participants only)")
+print("=" * 66)
 
 
-# ─────────────────────────────────────────────
-#  4. PREPROCESSING PIPELINE
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+#  HELPERS
+# ══════════════════════════════════════════════════════════════════════════════
+def hard_label(series):
+    return (series.fillna(-1) >= 0.5).astype(int)
+
+
+def tune_threshold(y_true, y_prob, beta):
+    grid = np.linspace(0.02, 0.98, 193)
+    scores = [fbeta_score(y_true, (y_prob >= t).astype(int), beta=beta, zero_division=0)
+              for t in grid]
+    return float(grid[int(np.argmax(scores))])
+
+
+def evaluate(y_true, y_prob, threshold, beta):
+    pred = (y_prob >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, pred, labels=[0, 1]).ravel()
+    return {
+        "AUC": float(roc_auc_score(y_true, y_prob)),
+        "Recall": float(recall_score(y_true, pred, zero_division=0)),
+        "Precision": float(precision_score(y_true, pred, zero_division=0)),
+        "F1": float(f1_score(y_true, pred, zero_division=0)),
+        "Fbeta": float(fbeta_score(y_true, pred, beta=beta, zero_division=0)),
+        "Brier": float(brier_score_loss(y_true, y_prob)),
+        "TP": int(tp), "FP": int(fp), "TN": int(tn), "FN": int(fn),
+    }
+
 
 def make_preprocessor():
     return Pipeline([
         ("imputer", SimpleImputer(strategy="median")),
-        ("scaler",  StandardScaler()),
+        ("scaler", StandardScaler()),
     ])
 
 
-# ─────────────────────────────────────────────
-#  5. TRAIN / TEST SPLIT
-# ─────────────────────────────────────────────
-
-def split(df, target_col):
-    sub = df.dropna(subset=[target_col]).copy()
-    X = sub[FEATURE_COLS]
-    y = sub[target_col].astype(int)
-    return train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
+def make_splits(y):
+    idx = np.arange(len(y))
+    idx_tv, idx_test = train_test_split(
+        idx, test_size=TEST_SIZE, stratify=y, random_state=SEED)
+    idx_train, idx_val = train_test_split(
+        idx_tv, test_size=VAL_SIZE, stratify=y[idx_tv], random_state=SEED)
+    return idx_train, idx_val, idx_test
 
 
-# ─────────────────────────────────────────────
-#  6. EVALUATION
-# ─────────────────────────────────────────────
+# ══════════════════════════════════════════════════════════════════════════════
+#  LOAD DATA
+# ══════════════════════════════════════════════════════════════════════════════
+if not DATA_CSV.exists():
+    raise FileNotFoundError(f"Dataset not found: {DATA_CSV}")
 
-def evaluate(name, y_true, y_prob, y_pred, task):
-    auc    = roc_auc_score(y_true, y_prob)
-    f1     = f1_score(y_true, y_pred, zero_division=0)
-    rec    = recall_score(y_true, y_pred, zero_division=0)
-    prec   = precision_score(y_true, y_pred, zero_division=0)
-    brier  = brier_score_loss(y_true, y_prob)
-    print(f"\n  [{task}] {name}")
-    print(f"    AUC    : {auc:.4f}")
-    print(f"    F1     : {f1:.4f}")
-    print(f"    Recall : {rec:.4f}")
-    print(f"    Prec   : {prec:.4f}")
-    print(f"    Brier  : {brier:.4f}")
-    return {"model": name, "task": task, "AUC": auc, "F1": f1,
-            "Recall": rec, "Precision": prec, "Brier": brier}
+df = pd.read_csv(DATA_CSV)
+df = df.dropna(subset=list(TASKS.values()), how="all").copy()
+FEATURE_COLS = [c for c in FEATURE_COLS if c in df.columns]
+print(f"\nLoaded : {DATA_CSV}")
+print(f"Rows   : {len(df):,}")
+print(f"Features used : {len(FEATURE_COLS)}")
+
+results, summary = [], {"dataset": str(DATA_CSV), "seed": SEED,
+                        "test_size": TEST_SIZE, "val_size": VAL_SIZE,
+                        "features": FEATURE_COLS, "tasks": {}}
 
 
-def plot_roc(y_true, y_prob, label, task, ax):
-    fpr, tpr, _ = roc_curve(y_true, y_prob)
-    auc = roc_auc_score(y_true, y_prob)
-    ax.plot(fpr, tpr, label=f"{label} (AUC={auc:.3f})")
-
-
-# ─────────────────────────────────────────────
-#  7. TRAIN MODELS FOR EACH TASK
-# ─────────────────────────────────────────────
-
-results = []
-
-TASKS = {
-    "Diabetes":     "diabetes_label_hard",
-    "Hypertension": "hypertension_label_hard",
-}
-
+# ══════════════════════════════════════════════════════════════════════════════
+#  TRAIN EACH TASK
+# ══════════════════════════════════════════════════════════════════════════════
 for task_name, target_col in TASKS.items():
-    print(f"\n{'─'*55}")
+    task_key = task_name.lower()
+    beta = BETA[task_name]
+
+    print(f"\n{'─' * 60}")
     print(f"  TASK: {task_name.upper()}")
-    print(f"{'─'*55}")
+    print(f"{'─' * 60}")
 
-    X_train, X_test, y_train, y_test = split(df, target_col)
-    print(f"  Train: {len(X_train):,}  |  Test: {len(X_test):,}")
+    sub = df.dropna(subset=[target_col]).reset_index(drop=True)
+    y = hard_label(sub[target_col]).values
+    idx_train, idx_val, idx_test = make_splits(y)
 
+    print(f"  Train {len(idx_train):,} | Val {len(idx_val):,} | Test {len(idx_test):,}")
+    print(f"  Positive rate: train {y[idx_train].mean():.1%} | "
+          f"val {y[idx_val].mean():.1%} | test {y[idx_test].mean():.1%}")
+
+    # ── split manifest (Stage 3 reuses these exact folds) ─────────────────────
+    manifest = {
+        "dataset": DATA_CSV.name,
+        "target": target_col,
+        "seed": SEED,
+        "test_size": TEST_SIZE,
+        "val_size": VAL_SIZE,
+        "n_rows": int(len(sub)),
+        "features": FEATURE_COLS,
+    }
+    if "participant_id" in sub.columns:
+        pid = sub["participant_id"].astype(str)
+        manifest["participant_ids"] = {
+            "train": pid.iloc[idx_train].tolist(),
+            "val": pid.iloc[idx_val].tolist(),
+            "test": pid.iloc[idx_test].tolist(),
+        }
+    with open(MODEL_DIR / f"split_manifest_{task_key}.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f)
+
+    # ── preprocess (fit on TRAIN only) ───────────────────────────────────────
+    X = sub[FEATURE_COLS]
     prep = make_preprocessor()
-    X_train_p = prep.fit_transform(X_train)
-    X_test_p  = prep.transform(X_test)
+    Xtr = prep.fit_transform(X.iloc[idx_train])
+    Xva = prep.transform(X.iloc[idx_val])
+    Xte = prep.transform(X.iloc[idx_test])
+    ytr, yva, yte = y[idx_train], y[idx_val], y[idx_test]
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-    fig.suptitle(f"{task_name} — Model Comparison", fontsize=14)
+    fig.suptitle(f"{task_name} — Baseline model comparison", fontsize=14)
 
-    # ── 7a. Logistic Regression (Baseline) ──
-    lr = LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)
-    lr.fit(X_train_p, y_train)
-    lr_prob = lr.predict_proba(X_test_p)[:, 1]
-    lr_pred = (lr_prob >= 0.5).astype(int)
-    r = evaluate("Logistic Regression", y_test, lr_prob, lr_pred, task_name)
-    results.append(r)
-    plot_roc(y_test, lr_prob, "Logistic Regression", task_name, axes[0])
+    # ── Logistic Regression ──────────────────────────────────────────────────
+    lr = LogisticRegression(max_iter=2000, class_weight="balanced", random_state=SEED)
+    lr.fit(Xtr, ytr)
+    lr_val = lr.predict_proba(Xva)[:, 1]
+    lr_thr = tune_threshold(yva, lr_val, beta)
+    lr_test = lr.predict_proba(Xte)[:, 1]
+    m = evaluate(yte, lr_test, lr_thr, beta)
+    results.append({"model": "Logistic Regression", "task": task_name,
+                    "threshold": round(lr_thr, 4), "val_AUC": round(float(roc_auc_score(yva, lr_val)), 4),
+                    **{k: round(v, 4) if isinstance(v, float) else v for k, v in m.items()}})
+    fpr, tpr, _ = roc_curve(yte, lr_test)
+    axes[0].plot(fpr, tpr, label=f"Logistic Regression (AUC={m['AUC']:.3f})")
 
-    # ── 7b. XGBoost (Main) ──
-    scale_pos = int((y_train == 0).sum() / max((y_train == 1).sum(), 1))
-    xgb = XGBClassifier(
-        n_estimators=300,
-        max_depth=6,
-        learning_rate=0.05,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        scale_pos_weight=scale_pos,
-        use_label_encoder=False,
-        eval_metric="auc",
-        random_state=42,
-        verbosity=0,
-    )
-    xgb.fit(
-        X_train_p, y_train,
-        eval_set=[(X_test_p, y_test)],
-        verbose=False,
-    )
-    xgb_prob = xgb.predict_proba(X_test_p)[:, 1]
-    xgb_pred = (xgb_prob >= 0.5).astype(int)
-    r = evaluate("XGBoost", y_test, xgb_prob, xgb_pred, task_name)
-    results.append(r)
-    plot_roc(y_test, xgb_prob, "XGBoost", task_name, axes[0])
+    # ── XGBoost grid, selected on validation AUC ─────────────────────────────
+    scale_pos = float((ytr == 0).sum() / max((ytr == 1).sum(), 1))
+    best = None
+    for params in XGB_GRID:
+        candidate = XGBClassifier(
+            **params,
+            objective="binary:logistic",
+            eval_metric="auc",
+            tree_method="hist",
+            scale_pos_weight=scale_pos,
+            random_state=SEED,
+            n_jobs=N_JOBS,
+            early_stopping_rounds=60,
+        )
+        candidate.fit(Xtr, ytr, eval_set=[(Xva, yva)], verbose=False)
+        val_auc = float(roc_auc_score(yva, candidate.predict_proba(Xva)[:, 1]))
+        print(f"  xgb {params} → val AUC {val_auc:.4f}")
+        if best is None or val_auc > best[0]:
+            best = (val_auc, candidate, params)
 
-    # ── 7c. Calibrated XGBoost ──
-    xgb_cal = CalibratedClassifierCV(
-        XGBClassifier(
-            n_estimators=200, max_depth=5, learning_rate=0.05,
-            scale_pos_weight=scale_pos, use_label_encoder=False,
-            eval_metric="auc", random_state=42, verbosity=0,
-        ),
-        method="isotonic", cv=3,
-    )
-    xgb_cal.fit(X_train_p, y_train)
-    xgb_cal_prob = xgb_cal.predict_proba(X_test_p)[:, 1]
-    xgb_cal_pred = (xgb_cal_prob >= 0.5).astype(int)
-    r = evaluate("XGBoost (Calibrated)", y_test, xgb_cal_prob, xgb_cal_pred, task_name)
-    results.append(r)
-    plot_roc(y_test, xgb_cal_prob, "XGBoost Calibrated", task_name, axes[0])
+    val_auc, xgb, best_params = best
+    xgb_val = xgb.predict_proba(Xva)[:, 1]
+    xgb_thr = tune_threshold(yva, xgb_val, beta)
+    xgb_test = xgb.predict_proba(Xte)[:, 1]
+    m = evaluate(yte, xgb_test, xgb_thr, beta)
+    results.append({"model": "XGBoost", "task": task_name,
+                    "threshold": round(xgb_thr, 4), "val_AUC": round(val_auc, 4),
+                    **{k: round(v, 4) if isinstance(v, float) else v for k, v in m.items()}})
+    fpr, tpr, _ = roc_curve(yte, xgb_test)
+    axes[0].plot(fpr, tpr, label=f"XGBoost (AUC={m['AUC']:.3f})")
 
-    # ROC plot formatting
-    axes[0].plot([0,1],[0,1],"k--", alpha=0.4)
-    axes[0].set_xlabel("False Positive Rate")
-    axes[0].set_ylabel("True Positive Rate")
-    axes[0].set_title("ROC Curves")
+    print(f"\n  Test [{task_name}] XGBoost @ t={xgb_thr:.3f}: "
+          f"AUC {m['AUC']:.4f} | Recall {m['Recall']:.4f} | "
+          f"Precision {m['Precision']:.4f} | F1 {m['F1']:.4f} | Brier {m['Brier']:.4f}")
+
+    # ── plots ────────────────────────────────────────────────────────────────
+    axes[0].plot([0, 1], [0, 1], "k--", alpha=0.4)
+    axes[0].set(xlabel="False positive rate", ylabel="True positive rate", title="ROC curves")
     axes[0].legend(loc="lower right", fontsize=9)
+    axes[0].grid(alpha=0.3)
 
-    # Confusion matrix (XGBoost best model)
-    cm = confusion_matrix(y_test, xgb_pred)
+    cm = confusion_matrix(yte, (xgb_test >= xgb_thr).astype(int))
     sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", ax=axes[1],
-                xticklabels=["No","Yes"], yticklabels=["No","Yes"])
-    axes[1].set_xlabel("Predicted")
-    axes[1].set_ylabel("Actual")
-    axes[1].set_title(f"XGBoost Confusion Matrix")
-
+                xticklabels=["No", "Yes"], yticklabels=["No", "Yes"])
+    axes[1].set(xlabel="Predicted", ylabel="Actual",
+                title=f"XGBoost confusion matrix (t={xgb_thr:.2f})")
     plt.tight_layout()
-    plt.savefig(f"outputs/plots/{task_name.lower()}_model_comparison.png", dpi=150)
+    plt.savefig(PLOT_DIR / f"{task_key}_model_comparison.png", dpi=150)
     plt.close()
-    print(f"  → Plot saved: outputs/plots/{task_name.lower()}_model_comparison.png")
 
-    # ── 7d. SHAP Explanation ──
-    print(f"\n  Computing SHAP values for {task_name}...")
-    explainer   = shap.TreeExplainer(xgb)
-    shap_values = explainer.shap_values(X_test_p)
-
-    # SHAP summary plot
+    # ── SHAP ─────────────────────────────────────────────────────────────────
+    print(f"  Computing SHAP values for {task_name}...")
+    explainer = shap.TreeExplainer(xgb)
+    shap_values = explainer.shap_values(Xte)
     plt.figure(figsize=(10, 7))
-    shap.summary_plot(
-        shap_values, X_test_p,
-        feature_names=FEATURE_COLS,
-        plot_type="bar",
-        show=False,
-    )
-    plt.title(f"SHAP Feature Importance — {task_name}")
+    shap.summary_plot(shap_values, Xte, feature_names=FEATURE_COLS,
+                      plot_type="bar", show=False)
+    plt.title(f"SHAP feature importance — {task_name}")
     plt.tight_layout()
-    plt.savefig(f"outputs/plots/{task_name.lower()}_shap_importance.png", dpi=150, bbox_inches="tight")
+    plt.savefig(PLOT_DIR / f"{task_key}_shap_importance.png", dpi=150, bbox_inches="tight")
     plt.close()
-    print(f"  → SHAP plot saved: outputs/plots/{task_name.lower()}_shap_importance.png")
 
-    # Save top-10 SHAP features
     mean_shap = np.abs(shap_values).mean(axis=0)
-    shap_df = pd.DataFrame({
-        "feature": FEATURE_COLS,
-        "mean_abs_shap": mean_shap
-    }).sort_values("mean_abs_shap", ascending=False).head(10)
-    print(f"\n  Top 10 SHAP features for {task_name}:")
-    print(shap_df.to_string(index=False))
+    top = (pd.DataFrame({"feature": FEATURE_COLS, "mean_abs_shap": mean_shap})
+           .sort_values("mean_abs_shap", ascending=False).head(10))
+    print(top.to_string(index=False))
 
-    # Save model + preprocessor
-    task_key = task_name.lower()
-    joblib.dump(xgb,  f"outputs/models/xgb_{task_key}.pkl")
-    joblib.dump(prep, f"outputs/models/preprocessor_{task_key}.pkl")
-    print(f"\n  → Model saved: outputs/models/xgb_{task_key}.pkl")
+    # ── save artefacts ───────────────────────────────────────────────────────
+    joblib.dump(xgb, MODEL_DIR / f"xgb_{task_key}.pkl")
+    joblib.dump(prep, MODEL_DIR / f"preprocessor_{task_key}.pkl")
+    joblib.dump(float(xgb_thr), MODEL_DIR / f"threshold_{task_key}.pkl")
+
+    summary["tasks"][task_key] = {
+        "target": target_col,
+        "n_train": int(len(idx_train)), "n_val": int(len(idx_val)), "n_test": int(len(idx_test)),
+        "pos_rate_test": round(float(yte.mean()), 4),
+        "xgb_params": best_params,
+        "xgb_best_iteration": int(getattr(xgb, "best_iteration", 0) or 0),
+        "threshold": round(xgb_thr, 4),
+        "val_auc": round(val_auc, 4),
+        "test": {k: round(v, 4) if isinstance(v, float) else v for k, v in m.items()},
+        "top_shap": top.to_dict(orient="records"),
+    }
+    print(f"  Saved: xgb_{task_key}.pkl, preprocessor_{task_key}.pkl, threshold_{task_key}.pkl")
 
 
-# ─────────────────────────────────────────────
-#  8. RESULTS SUMMARY
-# ─────────────────────────────────────────────
-
-print(f"\n{'═'*60}")
-print("RESULTS SUMMARY")
-print(f"{'═'*60}")
+# ══════════════════════════════════════════════════════════════════════════════
+#  RESULTS
+# ══════════════════════════════════════════════════════════════════════════════
 results_df = pd.DataFrame(results)
+print("\n" + "═" * 66)
+print("  RESULTS (real held-out test set, thresholds tuned on validation)")
+print("═" * 66)
 print(results_df.to_string(index=False))
-results_df.to_csv("outputs/baseline_results.csv", index=False)
-print(f"\n→ Full results saved: outputs/baseline_results.csv")
+results_df.to_csv(OUT_DIR / "baseline_results.csv", index=False)
 
+with open(MODEL_DIR / "stage1_summary.json", "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
 
-# ─────────────────────────────────────────────
-#  9. INFERENCE FUNCTION (for prototype integration)
-# ─────────────────────────────────────────────
-
-def predict_risk(nutrient_dict: dict) -> dict:
-    """
-    Given a dict of daily-average nutrient values, return risk scores.
-
-    Example input:
-        nutrient_dict = {
-            "age": 45, "gender": 1, "bmi": 27.5,
-            "calories_avg": 2100, "carbs_g_avg": 280,
-            "sodium_mg_avg": 3200, "fiber_g_avg": 18,
-            ...
-        }
-    Returns:
-        {
-            "diabetes_risk":     0.32,   # probability 0-1
-            "hypertension_risk": 0.61,
-            "diabetes_class":    0,      # 0=low 1=high
-            "hypertension_class":1,
-        }
-    """
-    row = pd.DataFrame([nutrient_dict])
-    # Fill missing features with 0 (will be imputed)
-    for col in FEATURE_COLS:
-        if col not in row.columns:
-            row[col] = np.nan
-
-    out = {}
-    for task_name, _ in TASKS.items():
-        task_key = task_name.lower()
-        try:
-            prep_  = joblib.load(f"outputs/models/preprocessor_{task_key}.pkl")
-            model_ = joblib.load(f"outputs/models/xgb_{task_key}.pkl")
-            X_     = prep_.transform(row[FEATURE_COLS])
-            prob   = model_.predict_proba(X_)[0][1]
-            cls    = int(prob >= 0.5)
-            out[f"{task_key}_risk"]  = round(float(prob), 4)
-            out[f"{task_key}_class"] = cls
-        except Exception as e:
-            out[f"{task_key}_risk"]  = None
-            out[f"{task_key}_class"] = None
-    return out
-
-
-print("Stage 1 complete.")
-print("   Next: Run model_stage2_transformer.py for deep learning")
+print(f"\nSaved → {OUT_DIR / 'baseline_results.csv'}")
+print(f"Saved → {MODEL_DIR / 'stage1_summary.json'}")
+print("\nNext: python model_stage3_compare.py")

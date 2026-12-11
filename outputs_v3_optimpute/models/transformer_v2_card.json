@@ -1,0 +1,94 @@
+{
+  "model": "NutrientTransformer v2",
+  "config": {
+    "d_model": 64,
+    "nhead": 4,
+    "num_layers": 2,
+    "d_ff": 128,
+    "dropout": 0.2,
+    "batch_size": 256,
+    "epochs": 120,
+    "patience": 15,
+    "warmup": 5,
+    "lr": 0.0003,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "days": 7,
+    "sigma_shared": 0.25,
+    "sigma_each": 0.15,
+    "asian_weight": 1.0,
+    "tta": 5,
+    "seed": 42,
+    "pos_weight": {
+      "diabetes": 1.0,
+      "hypertension": 1.0
+    }
+  },
+  "parameters": 78562,
+  "best_epoch": 27,
+  "split_sizes": [
+    8995,
+    1928,
+    1928
+  ],
+  "dataset_fingerprint": "e93f8cbdfedc",
+  "targets": "diabetes (diabetes only, no pre-diabetes) and hypertension",
+  "test_set": "real NHANES rows only; same split as all baselines",
+  "calibration": "isotonic regression fitted on the validation set",
+  "thresholds": {
+    "diabetes": 0.155,
+    "hypertension": 0.335
+  },
+  "test_metrics": {
+    "diabetes": {
+      "n": 1928,
+      "prevalence": 0.15975103734439833,
+      "AUC": 0.8211580086580086,
+      "PR_AUC": 0.43251102436978517,
+      "Brier": 0.10916731498440674,
+      "threshold": 0.155,
+      "Recall": 0.6915584415584416,
+      "Precision": 0.3685121107266436,
+      "Specificity": 0.7746913580246914,
+      "FlagRate": 0.29979253112033194,
+      "F1": 0.48081264108352145,
+      "Fbeta": 0.48081264108352145,
+      "TP": 213,
+      "FP": 365,
+      "TN": 1255,
+      "FN": 95,
+      "AUC_CI95": [
+        0.7988147988879466,
+        0.8450954324069679
+      ]
+    },
+    "hypertension": {
+      "n": 1928,
+      "prevalence": 0.4107883817427386,
+      "AUC": 0.830188993811353,
+      "PR_AUC": 0.7489842049030304,
+      "Brier": 0.1654667527235234,
+      "threshold": 0.335,
+      "Recall": 0.821969696969697,
+      "Precision": 0.6589068825910931,
+      "Specificity": 0.7033450704225352,
+      "FlagRate": 0.5124481327800829,
+      "F1": 0.7314606741573034,
+      "Fbeta": 0.7314606741573034,
+      "TP": 651,
+      "FP": 337,
+      "TN": 799,
+      "FN": 141,
+      "AUC_CI95": [
+        0.8133095834302013,
+        0.8482552850637636
+      ]
+    }
+  },
+  "sequence_note": "NHANES provides 1-2 recalled days per person. The 7-day sequence is SIMULATED around each person's average intake (log-normal, mean-preserving). Only the weekly mean carries real information.",
+  "limitations": [
+    "US NHANES population; no direct validation on a Myanmar cohort",
+    "Dietary recall is self-reported and noisy",
+    "Not a diagnostic tool"
+  ]
+}

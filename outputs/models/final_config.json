@@ -1,0 +1,34 @@
+{
+  "created": "2026-11-10T12:54:41",
+  "protocol": "real held-out NHANES rows; diabetes = HbA1c>=6.5 or diagnosed; thresholds tuned on real validation rows (F2 diabetes, F1.5 hypertension)",
+  "thresholds": {
+    "transformer_original": {
+      "diabetes": 0.54,
+      "hypertension": 0.51
+    },
+    "transformer_balanced": {
+      "diabetes": 0.31,
+      "hypertension": 0.29
+    },
+    "xgboost": {
+      "diabetes": 0.39,
+      "hypertension": 0.28
+    }
+  },
+  "diabetes": {
+    "model": "xgboost",
+    "why": "highest AUC on real held-out participants",
+    "threshold": 0.39,
+    "auc": 0.8626,
+    "recall": 0.8368,
+    "precision": 0.3722
+  },
+  "hypertension": {
+    "model": "xgboost",
+    "why": "highest AUC on real held-out participants (statistically tied with: transformer_balanced, transformer_original - the 95% intervals overlap)",
+    "threshold": 0.28,
+    "auc": 0.8287,
+    "recall": 0.9122,
+    "precision": 0.5698
+  }
+}
